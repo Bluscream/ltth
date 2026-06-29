@@ -1,10 +1,10 @@
-(function () {
+﻿(function () {
   'use strict';
 
   const PROVIDERS = ['openai', 'gemini', 'openrouter', 'ollama'];
   const EVENTS = ['chat', 'gift', 'follow', 'share', 'like', 'subscribe', 'join'];
   const PROFILE_FIELDS = ['display_name', 'language', 'tags', 'is_vip', 'vip_tier', 'total_visits', 'total_comments', 'total_gifts_sent', 'total_coins_spent'];
-  const LIVE_HOST_HEALTH_REFRESH_MS = 10000;
+  const LIVE_HOST_HEALTH_REFRESH_MS = 5000;
   const state = {
     config: null,
     voices: [],
@@ -12,14 +12,37 @@
     avatars: [],
     personalities: [],
     devices: [],
+    inputDevices: [],
+    asrStatus: {},
     status: {},
     ttsStatus: {},
     ttsQueue: {},
     preflight: null,
+    greetingWarmup: {
+      running: false,
+      lastResult: null,
+      lastError: null
+    },
     healthTimer: null,
     healthRefreshing: false,
     lastHealthAt: null,
-    loaded: false
+    loaded: false,
+    hostAsr: {
+      recording: false,
+      stream: null,
+      recorder: null,
+      audioContext: null,
+      sourceNode: null,
+      processorNode: null,
+      wavChunks: [],
+      wavSampleRate: 16000,
+      segmentTimer: null,
+      lastTranscript: null,
+      lastUpload: null,
+      lastSignal: null,
+      lastSkip: null,
+      lastError: null
+    }
   };
 
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -132,14 +155,40 @@
         label: `${device.label || device.deviceId}${device.source === 'system' ? ' (System-Fallback)' : ''}`
       }))
     ];
-    const configuredId = get('audio.outputDeviceId');
+    const configuredEntries = [
+      { value: get('animaze.audioOutputDeviceId'), label: get('animaze.audioOutputDeviceLabel') },
+      { value: get('audio.outputDeviceId'), label: get('audio.outputDeviceLabel') }
+    ].filter(entry => entry.value);
+    for (const entry of configuredEntries) {
+      if (!options.some(option => option.value === entry.value)) {
+        options.splice(1, 0, {
+          value: entry.value,
+          label: `${entry.label || entry.value} (nicht freigegeben / neu auswählen)`
+        });
+      }
+    }
+    return options;
+  }  function hostInputOptions() {
+    const options = [
+      { value: '', label: 'Browser-Standardmikrofon' },
+      ...state.inputDevices.map(device => ({
+        value: device.deviceId,
+        label: device.label || device.deviceId
+      }))
+    ];
+    const configuredId = get('asr.deviceId');
     if (configuredId && !options.some(option => option.value === configuredId)) {
       options.splice(1, 0, {
         value: configuredId,
-        label: `${get('audio.outputDeviceLabel') || configuredId} (nicht freigegeben / neu auswählen)`
+        label: `${get('asr.deviceLabel') || configuredId} (nicht freigegeben / neu auswaehlen)`
       });
     }
     return options;
+  }
+
+  function isUnsafeHostMic(device = {}) {
+    const label = String(device.label || '').toLocaleLowerCase();
+    return /\b(cable|vb-audio|monitor|loopback|stereo mix|wasapi|output|speaker|lautsprecher)\b/.test(label);
   }
 
   function supportsSinkId() {
@@ -147,8 +196,9 @@
   }
 
   function renderAudioRoutingStatus() {
-    const outputLabel = get('audio.outputDeviceLabel') || 'Windows-Standardgerät';
-    const outputId = get('audio.outputDeviceId');
+    const animazeOutputLabel = get('animaze.audioOutputDeviceLabel') || 'Windows-Standardgerät';
+    const animazeOutputId = get('animaze.audioOutputDeviceId') || get('audio.outputDeviceId');
+    const browserFallbackLabel = get('audio.outputDeviceLabel') || 'nicht gesetzt';
     const sinkSupported = supportsSinkId();
     const ttsStatus = state.ttsStatus.status || state.ttsStatus;
     const ttsReady = ttsStatus.initialized !== false;
@@ -160,14 +210,15 @@
     const lastError = playback.lastError || '';
     const sinkClass = sinkSupported ? 'text-green-400' : 'text-yellow-300';
     const routingHint = sinkSupported
-      ? 'Browser kann das gespeicherte Ausgabegerät direkt ansteuern.'
+      ? 'Browser kann die Animaze-Ausgabe direkt ansteuern.'
       : 'setSinkId nicht verfügbar: Audio läuft über das Windows-Standardgerät. Setze Windows-Standardausgabe auf CABLE Input oder nutze Chrome/Edge mit Audiogerätefreigabe.';
 
     return `<div id="liveHostAudioRoutingStatus" class="rounded-lg border border-gray-700 bg-gray-900/70 p-3 text-sm">
       <div class="font-semibold mb-2">Audio-Betriebsstatus</div>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
         <div>Fish.audio: <strong class="${ttsReady ? 'text-green-400' : 'text-red-400'}">${ttsReady ? 'bereit' : 'nicht bereit'}</strong> (${escapeHtml(ttsEngine)})</div>
-        <div>Ausgabe: <strong>${escapeHtml(outputLabel)}</strong>${outputId ? '' : ' (Default)'}</div>
+        <div>Animaze-Ausgabe: <strong>${escapeHtml(animazeOutputLabel)}</strong>${animazeOutputId ? '' : ' (Default)'}</div>
+        <div>Browser-Fallback: <strong>${escapeHtml(browserFallbackLabel)}</strong>${get('audio.outputDeviceId') ? '' : ' (optional)'}</div>
         <div>setSinkId: <strong class="${sinkClass}">${sinkSupported ? 'verfügbar' : 'nicht verfügbar'}</strong></div>
         <div>TTS-Queue: <strong>${escapeHtml(queueSize)}</strong>${currentText ? ` · ${escapeHtml(String(currentText).slice(0, 80))}` : ''}</div>
         <div>Browser-Playback: <strong class="${lastError ? 'text-red-400' : 'text-green-400'}">${escapeHtml(playback.status || 'idle')}</strong></div>
@@ -177,9 +228,7 @@
       ${lastRouting.reason ? `<p class="text-xs text-yellow-300 mt-2">Routing-Hinweis: ${escapeHtml(lastRouting.reason)}</p>` : ''}
       <p class="text-xs text-gray-400 mt-2">${escapeHtml(routingHint)}</p>
     </div>`;
-  }
-
-  function renderRuntimeDiagnostics() {
+  }  function renderRuntimeDiagnostics() {
     const runtime = state.status.liveHostRuntime || {};
     const diagnostics = runtime.diagnostics || {};
     const movement = diagnostics.lastMovementTest || null;
@@ -221,6 +270,56 @@
     </div>`;
   }
 
+  function renderHostAsr() {
+    const status = state.asrStatus.status || state.asrStatus || {};
+    const counters = status.counters || {};
+    const lastDecision = status.lastDecision || state.status.liveHostRuntime?.diagnostics?.lastHostSpeechDecision || null;
+    const lastUpload = state.hostAsr.lastUpload || {};
+    const selectedDevice = state.inputDevices.find(device => device.deviceId === get('asr.deviceId')) || {};
+    const unsafeSelected = selectedDevice.deviceId ? isUnsafeHostMic(selectedDevice) : false;
+    const readyClass = status.ready ? 'text-green-400' : 'text-yellow-300';
+    const recordingClass = state.hostAsr.recording ? 'text-green-400' : 'text-gray-400';
+    return `<section class="mt-4"><div class="card"><h2 class="text-xl font-bold mb-3">Host-STT / Streamer-Mikrofon</h2>
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+        ${input('asr.enabled', 'Host-STT aktiv', { type: 'checkbox' })}
+        ${input('asr.deviceId', 'Mikrofon fuer Streamer -> AI Host', { type: 'select', options: hostInputOptions() })}
+        ${input('asr.unsafeOverride', 'Loopback-Risiko erlauben', { type: 'checkbox' })}
+        ${input('asr.language', 'STT-Sprache')}
+        ${input('asr.silenceTimeoutMs', 'Stille-Fenster (ms)', { type: 'number', min: 250, max: 5000 })}
+        ${input('asr.maxSegmentMs', 'Segmentlaenge (ms)', { type: 'number', min: 1000, max: 30000 })}
+        ${input('asr.minTranscriptChars', 'Min. Zeichen', { type: 'number', min: 1, max: 500 })}
+        ${input('asr.speechRmsThreshold', 'Speech RMS Schwelle', { type: 'number', min: 0, max: 0.25, step: 0.001 })}
+        ${input('asr.speechPeakThreshold', 'Speech Peak Schwelle', { type: 'number', min: 0, max: 1, step: 0.001 })}
+        ${input('asr.minSpeechMs', 'Min. Sprachdauer (ms)', { type: 'number', min: 0, max: 5000 })}
+        ${input('asr.maxAudioBytes', 'Max. Audio Bytes', { type: 'number', min: 1024, max: 8388608 })}
+        ${input('asr.rateLimitMax', 'Uploads/Fenster', { type: 'number', min: 1, max: 120 })}
+        ${input('asr.rateLimitWindowMs', 'Rate-Fenster (ms)', { type: 'number', min: 1000, max: 3600000 })}
+      </div>
+      <div class="rounded-lg border border-gray-700 bg-gray-900/70 p-3 text-sm mt-3">
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+          <div>Backend: <strong class="${readyClass}">${status.ready ? 'bereit' : 'nicht bereit'}</strong></div>
+          <div>Aufnahme: <strong class="${recordingClass}">${state.hostAsr.recording ? 'laeuft' : 'gestoppt'}</strong></div>
+          <div>Fish.audio: <strong class="${status.fishConfigured ? 'text-green-400' : 'text-red-300'}">${status.fishConfigured ? 'konfiguriert' : 'fehlt'}</strong></div>
+          <div>Transkripte/Akzeptiert: <strong>${escapeHtml(counters.transcribed ?? 0)} / ${escapeHtml(counters.accepted ?? 0)}</strong></div>
+          <div>Blockiert/Fehler: <strong>${escapeHtml(counters.rejected ?? 0)} / ${escapeHtml(counters.errors ?? 0)}</strong></div>
+          <div>Latenz: <strong>${escapeHtml(status.lastLatencyMs ?? lastUpload.latencyMs ?? '-')}ms</strong></div>
+        </div>
+        ${unsafeSelected && !get('asr.unsafeOverride') ? '<p class="text-xs text-red-300 mt-2">Ausgewaehltes Geraet wirkt wie Loopback/Monitor. Fuer echte Streamer-Kommunikation ein physisches Mikrofon waehlen oder Override bewusst aktivieren.</p>' : ''}
+        ${state.hostAsr.lastTranscript ? `<p class="text-xs text-gray-300 mt-2">Letztes Transkript: ${escapeHtml(state.hostAsr.lastTranscript)}</p>` : ''}
+        ${state.hostAsr.lastSignal ? `<p class="text-xs text-gray-400 mt-2">Letztes Mikrofonsignal: RMS ${escapeHtml(state.hostAsr.lastSignal.rms)} / Peak ${escapeHtml(state.hostAsr.lastSignal.peak)} / ${escapeHtml(state.hostAsr.lastSignal.durationMs)} ms</p>` : ''}
+        ${state.hostAsr.lastSkip ? `<p class="text-xs text-yellow-300 mt-2">Letztes Segment nicht hochgeladen: ${escapeHtml(state.hostAsr.lastSkip.reason)}</p>` : ''}
+        ${lastDecision ? `<p class="text-xs ${lastDecision.respond === false ? 'text-yellow-300' : 'text-green-400'} mt-2">Letzte Host-Decision: ${lastDecision.respond === false ? 'nicht antworten' : 'antworten'} - ${escapeHtml(lastDecision.reason || 'unknown')} - Score ${escapeHtml(lastDecision.score ?? '-')}</p>` : '<p class="text-xs text-gray-400 mt-2">Noch keine Host-Decision.</p>'}
+        ${state.hostAsr.lastError ? `<p class="text-xs text-red-300 mt-2">STT-Fehler: ${escapeHtml(state.hostAsr.lastError)}</p>` : ''}
+      </div>
+      <div class="flex flex-wrap gap-2 mt-3">
+        <button class="btn btn-secondary" data-refresh-input-devices>Host-Mikros aktualisieren/freigeben</button>
+        <button class="btn btn-secondary" data-asr-status>STT-Status pruefen</button>
+        <button class="btn btn-success" data-asr-start ${state.hostAsr.recording ? 'disabled' : ''}>Host-STT starten</button>
+        <button class="btn btn-danger" data-asr-stop ${state.hostAsr.recording ? '' : 'disabled'}>Host-STT stoppen</button>
+      </div>
+      ${actions('asr')}</div></section>`;
+  }
+
   function renderPreflightStatus() {
     if (!state.preflight) {
       return `<div id="liveHostPreflightStatus" class="text-sm text-gray-400">Noch kein Preflight ausgeführt.</div>`;
@@ -244,7 +343,7 @@
   function getBrowserPreflightState() {
     const audio = document.getElementById('animazingpal-tts-audio');
     const configuredOutputDeviceAvailable = isConfiguredOutputDeviceAvailable();
-    const outputSelect = document.querySelector('[data-lh="audio.outputDeviceId"]');
+    const outputSelect = document.querySelector('[data-lh="animaze.audioOutputDeviceId"]');
     const sinkSupported = Boolean(audio?.setSinkId) || supportsSinkId();
     return {
       browser: {
@@ -258,13 +357,11 @@
   }
 
   function isConfiguredOutputDeviceAvailable() {
-    const configuredId = get('audio.outputDeviceId');
+    const configuredId = get('animaze.audioOutputDeviceId') || get('audio.outputDeviceId');
     if (!configuredId) return true;
     if (configuredId.startsWith('system:')) return true;
     return state.devices.some(device => device.source !== 'system' && device.deviceId === configuredId);
-  }
-
-  function render() {
+  }  function render() {
     const root = document.getElementById('liveHostSettings');
     if (!root || !state.config) return;
     root.innerHTML = `
@@ -289,6 +386,7 @@
         ${input('source.username', 'Öffentlicher LIVE-Kanal')}${input('source.autoConnect', 'Automatisch lesend verbinden', { type: 'checkbox' })}
         <p class="text-sm text-gray-400">Nur eingehende Ereignisse. AnimazingPal sendet keine Chats, Likes, Follows oder Gifts an den fremden Kanal.</p>
       </div><button class="btn btn-success mt-3" data-source-connect>Jetzt lesend verbinden</button>${actions('source')}</div></section>
+      ${renderGreetingWarmup()}
       <section class="mt-4"><div class="card"><h2 class="text-xl font-bold mb-3">Brain-Provider</h2>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">${input('provider', 'Aktiver Provider', { type: 'select', options: PROVIDERS })}</div>
         <label class="block mt-3"><span class="text-gray-400 text-sm">Aktive Persönlichkeit</span><select class="select" id="liveHostPersonality"><option value="">Aktuelle Persönlichkeit beibehalten</option>${state.personalities.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join('')}</select></label>
@@ -303,6 +401,12 @@
         ${input('response.minDecisionScore', 'Min. Entscheidungs-Score', { type: 'number', min: 0, max: 1, step: 0.01 })}
         ${input('response.maxResponsesPerMinute', 'Antworten/Minute', { type: 'number', min: 1, max: 120 })}
         ${input('response.chatProbability', 'Chat-Wahrscheinlichkeit', { type: 'number', min: 0, max: 1, step: 0.01 })}
+        ${input('response.hostReplyProbability', 'Host-STT Antwortgate', { type: 'number', min: 0, max: 1, step: 0.01 })}
+        ${input('response.hostMinConfidence', 'Host-STT Mindestconfidence', { type: 'number', min: 0, max: 1, step: 0.01 })}
+        ${input('response.hostContextCooldownMs', 'Host-STT aktive Pause (ms)', { type: 'number', min: 0, max: 3600000 })}
+        ${input('response.hostOvertalkCooldownMs', 'Anti-Overtalk (ms)', { type: 'number', min: 0, max: 300000 })}
+        ${input('response.hostLongFormWordLimit', 'Langform-Wortlimit', { type: 'number', min: 1, max: 500 })}
+        ${input('response.sidekickName', 'Sidekick-Name global')}
         ${input('response.maxSentences', 'Max. Sätze', { type: 'number', min: 1, max: 10 })}${input('response.maxCharacters', 'Max. Zeichen', { type: 'number', min: 20, max: 4000 })}
         ${input('response.language', 'Sprache')}${input('response.cacheEnabled', 'Cache aktiv', { type: 'checkbox' })}
         ${input('response.cacheTtlMs', 'Cache TTL (ms)', { type: 'number', min: 0 })}${input('response.contextMessages', 'Kontextnachrichten', { type: 'number', min: 0, max: 100 })}
@@ -310,6 +414,7 @@
         ${input('response.speakCooldownMs', 'Sprech-Cooldown (ms)', { type: 'number', min: 0, max: 60000 })}
         ${input('response.silenceWarnAfterEvents', 'Silence-Warnung nach Events', { type: 'number', min: 1, max: 1000 })}
       </div><div class="mt-3">${textarea('response.systemPrompt', 'Systemprompt', 5)}</div>${actions('response')}</div></section>
+      ${renderHostAsr()}
       <section class="mt-4"><h2 class="text-xl font-bold mb-3">Ereignisse</h2><div class="grid grid-cols-1 gap-3">${EVENTS.map(eventCard).join('')}</div>${actions('events')}</section>
       ${renderTtsAudio()}
       ${renderMemory()}
@@ -320,6 +425,36 @@
     bind();
   }
 
+  function renderGreetingWarmup() {
+    const warmup = state.greetingWarmup || {};
+    const result = warmup.lastResult || null;
+    const streamer = get('viewerMemory.streamerId') || get('source.username') || 'pupcid';
+    const voice = get('tts.voiceId') || 'Globale Host-Stimme';
+    const runningLabel = warmup.running ? 'Warmup läuft...' : 'Top-20 Begrüßungen vorerzeugen';
+    const status = result
+      ? `<div class="mt-3 rounded-lg border ${result.success ? 'border-green-700 bg-green-950/30 text-green-200' : 'border-yellow-700 bg-yellow-950/30 text-yellow-100'} p-3 text-sm">
+          <div class="font-semibold">Letzter Warmup: ${result.success ? 'abgeschlossen' : 'teilweise abgeschlossen'}</div>
+          <div>Streamer: ${escapeHtml(result.streamerId || streamer)} · User gefunden: ${escapeHtml(result.foundUsers ?? 0)} · Generiert: ${escapeHtml(result.generated ?? 0)} · Zielvarianten: ${escapeHtml(result.targetVariants ?? 3)}</div>
+          ${Array.isArray(result.errors) && result.errors.length ? `<div class="text-red-300 mt-1">Fehler: ${escapeHtml(result.errors.map(item => `${item.username}: ${item.error}`).join('; '))}</div>` : ''}
+        </div>`
+      : '<p class="text-xs text-gray-500 mt-3">Noch kein Warmup in dieser Browser-Session ausgeführt.</p>';
+    return `<section class="mt-4"><div class="card">
+      <h2 class="text-xl font-bold mb-3">Begrüßungs-Warmup</h2>
+      <p class="text-sm text-gray-400 mb-3">Erzeugt gecachte Begrüßungsvarianten inklusive Fish.audio-Audio. Danach werden bekannte Viewer ohne neuen LLM-/TTS-Call begrüßt.</p>
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+        <label class="block md:col-span-2"><span class="text-gray-400 text-sm">Streamer-Profil</span><input class="input" id="greetingWarmupStreamer" value="${escapeHtml(streamer)}" placeholder="pupcid"></label>
+        <label class="block"><span class="text-gray-400 text-sm">Top-User Limit</span><input class="input" id="greetingWarmupLimit" type="number" min="1" max="100" value="20"></label>
+        <label class="block"><span class="text-gray-400 text-sm">Varianten/User</span><input class="input" id="greetingWarmupVariants" type="number" min="1" max="3" value="3"></label>
+      </div>
+      <div class="flex flex-wrap items-center gap-3 mt-3">
+        <button class="btn btn-success" data-greeting-warmup ${warmup.running ? 'disabled' : ''}>${escapeHtml(runningLabel)}</button>
+        <span class="text-sm text-gray-400">Stimme: ${escapeHtml(voice)} · Standard: Top-20 × 3 Varianten</span>
+      </div>
+      ${warmup.lastError ? `<p class="text-sm text-red-300 mt-3">Warmup-Fehler: ${escapeHtml(warmup.lastError)}</p>` : ''}
+      ${status}
+    </div></section>`;
+  }
+
   function renderTtsAudio() {
     return `<section class="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4"><div class="card"><h2 class="text-xl font-bold mb-3">Fish.audio</h2><div class="grid grid-cols-2 gap-3">
       ${input('tts.enabled', 'TTS aktiv', { type: 'checkbox' })}${input('tts.voiceId', 'Globale Host-Stimme', { type: 'select', options: voiceOptions() })}
@@ -328,18 +463,19 @@
       ${input('tts.streaming', 'Streaming', { type: 'checkbox' })}${input('tts.priority', 'Queue-Priorität', { type: 'number', min: 0, max: 100 })}
       ${input('tts.duckOtherAudio', 'Audio-Ducking', { type: 'checkbox' })}${input('tts.fallbackBehavior', 'Fallback', { type: 'select', options: ['silent', 'default-voice', 'error'] })}${input('tts.probeStaleMs', 'Probe-Stale nach ms', { type: 'number', min: 30000, max: 86400000 })}
     </div><label class="block mt-3"><span class="text-gray-400 text-sm">Testtext</span><input id="liveHostTestText" class="input" value="Hallo, ich bin dein intelligenter AnimazingPal Live Host."></label><button class="btn btn-success mt-3" data-speak-test>Sprachtest</button>${actions('tts')}</div>
-    <div class="card"><h2 class="text-xl font-bold mb-3">Audio-Routing</h2><div class="grid grid-cols-1 gap-3">
-      ${input('audio.outputDeviceId', 'Wiedergabegerät', { type: 'select', options: deviceOptions() })}
+    <div class="card"><h2 class="text-xl font-bold mb-3">Animaze-Ausgabe / Virtual Cable</h2><div class="grid grid-cols-1 gap-3">
+      ${input('animaze.audioOutputDeviceId', 'Animaze-Ausgabe / Virtual Cable', { type: 'select', options: deviceOptions() })}
+      ${renderAudioRoutingStatus()}
+      ${actions('animaze')}
+      <p class="text-xs text-gray-500">Animaze-Ausgabe und Browser-Fallback werden getrennt gespeichert. Wenn der Browser kein setSinkId unterstützt, nutzt die Ausgabe das Windows-Standardgerät.</p>
+      <button class="btn btn-success" data-pick-output-device>Animaze-Ausgabegerät auswählen und speichern</button>
+      <button class="btn btn-secondary" data-refresh-devices>Geräte aktualisieren</button>
+      ${input('audio.outputDeviceId', 'Browser-Fallback / Monitoring', { type: 'select', options: deviceOptions() })}
       ${input('audio.monitoringEnabled', 'Monitoring aktiv', { type: 'checkbox' })}${input('audio.monitoringVolume', 'Monitoring-Lautstärke', { type: 'number', min: 0, max: 100 })}
       ${input('audio.missingDeviceBehavior', 'Fehlendes Gerät', { type: 'select', options: ['mute', 'default', 'error'] })}
-      ${renderAudioRoutingStatus()}
-      <p class="text-xs text-gray-500">System-Fallback-Geräte kommen von Windows. Für direktes Browser-Routing muss das Gerät über den Auswahlbutton freigegeben sein; sonst nutzt der Player das Windows-Standardgerät.</p>
-      <button class="btn btn-success" data-pick-output-device>Audiogerät auswählen und speichern</button>
-      <button class="btn btn-secondary" data-refresh-devices>Geräte aktualisieren</button>
-    </div>${actions('audio')}</div></section>`;
-  }
-
-  function renderMemory() {
+      ${actions('audio')}
+    </div></div></section>`;
+  }  function renderMemory() {
     const allowed = get('viewerMemory.allowedProfileFields', []);
     return `<section class="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4"><div class="card"><h2 class="text-xl font-bold mb-3">Viewer Profiles & Long-Term Memory</h2><div class="grid grid-cols-2 gap-3">
       ${input('viewerMemory.enabled', 'Viewer Memory aktiv', { type: 'checkbox' })}${input('viewerMemory.streamerId', 'Streamer-ID')}
@@ -359,9 +495,10 @@
         ${input('avatarSwitch.enabled', 'Auto-Switch aktiv', { type: 'checkbox' })}${input('avatarSwitch.persistUntilNextSwitch', 'Bis zum nächsten Switch aktiv', { type: 'checkbox' })}
         ${input('avatarSwitch.revertAfterMs', 'Zurücksetzen nach ms', { type: 'number', min: 0 })}${input('avatarSwitch.matchGiftNameFallback', 'Gift-Name-Fallback', { type: 'checkbox' })}${input('avatarSwitch.waitForRepeatEnd', 'Streak-Ende abwarten', { type: 'checkbox' })}
       </div>
-      <div id="avatarBundleList" class="mt-4 space-y-2">${bundles.length ? bundles.map(bundle => `<div class="flex items-center gap-2 bg-gray-800 p-2 rounded"><strong class="flex-1">${escapeHtml(bundle.name || bundle.id)}</strong><span class="text-gray-400">${escapeHtml((bundle.giftIds || bundle.gifts || []).join(', '))}</span><button class="btn btn-secondary" data-bundle-edit="${escapeHtml(bundle.id)}">Bearbeiten</button><button class="btn btn-success" data-bundle-activate="${escapeHtml(bundle.id)}">Aktivieren</button><button class="btn btn-danger" data-bundle-delete="${escapeHtml(bundle.id)}">Löschen</button></div>`).join('') : '<p class="text-gray-400">Noch keine Bundles.</p>'}</div>
+      <div id="avatarBundleList" class="mt-4 space-y-2">${bundles.length ? bundles.map(bundle => `<div class="flex items-center gap-2 bg-gray-800 p-2 rounded"><strong class="flex-1">${escapeHtml(bundle.name || bundle.id)}${bundle.sidekickName ? ` (${escapeHtml(bundle.sidekickName)})` : ''}</strong><span class="text-gray-400">${escapeHtml((bundle.giftIds || bundle.gifts || []).join(', '))}</span><button class="btn btn-secondary" data-bundle-edit="${escapeHtml(bundle.id)}">Bearbeiten</button><button class="btn btn-success" data-bundle-activate="${escapeHtml(bundle.id)}">Aktivieren</button><button class="btn btn-danger" data-bundle-delete="${escapeHtml(bundle.id)}">Löschen</button></div>`).join('') : '<p class="text-gray-400">Noch keine Bundles.</p>'}</div>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
         <input class="input" id="bundleId" placeholder="Bundle-ID"><input class="input" id="bundleName" placeholder="Anzeigename">
+        <input class="input" id="bundleSidekickName" placeholder="Sidekick-Name für diesen Avatar">
         <select class="select" id="bundleAvatar"><option value="">Avatar wählen</option>${state.avatars.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join('')}</select>
         <select class="select" id="bundlePersonality"><option value="">Persönlichkeit wählen</option>${state.personalities.map(item => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join('')}</select>
         <select class="select" id="bundleVoice">${voiceOptions().map(item => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join('')}</select>
@@ -429,10 +566,16 @@
       const device = document.querySelector('[data-lh="audio.outputDeviceId"]');
       set(patch, 'audio.outputDeviceLabel', device?.selectedOptions?.[0]?.textContent || '');
     }
+    if (section === 'animaze' || section === 'all') {
+      const device = document.querySelector('[data-lh="animaze.audioOutputDeviceId"]');
+      set(patch, 'animaze.audioOutputDeviceLabel', device?.selectedOptions?.[0]?.textContent || '');
+    }
+    if (section === 'asr' || section === 'all') {
+      const device = document.querySelector('[data-lh="asr.deviceId"]');
+      set(patch, 'asr.deviceLabel', device?.selectedOptions?.[0]?.textContent || '');
+    }
     return patch;
-  }
-
-  async function request(url, options = {}) {
+  }  async function request(url, options = {}) {
     const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
     const body = await response.json();
     if (!response.ok || body.success === false) throw new Error(body.error || `HTTP ${response.status}`);
@@ -486,6 +629,26 @@
     }
   }
 
+  async function loadHostInputDevices(requestPermission = false) {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    let permissionStream = null;
+    try {
+      if (requestPermission && navigator.mediaDevices.getUserMedia) {
+        permissionStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      state.inputDevices = devices
+        .filter(device => device.kind === 'audioinput')
+        .map(device => ({ deviceId: device.deviceId, label: device.label || device.deviceId, source: 'browser' }));
+      return state.inputDevices;
+    } catch (error) {
+      notify(`Host-Mikrofone nicht lesbar: ${error.message}`, true);
+      return state.inputDevices || [];
+    } finally {
+      permissionStream?.getTracks?.().forEach(track => track.stop());
+    }
+  }
+
   async function loadSystemDevices() {
     try {
       const payload = await request('/api/animazingpal/live-host/audio-devices');
@@ -509,18 +672,16 @@
     state.devices = [...state.devices.filter(item => item.deviceId !== device.deviceId), device];
     const body = await request('/api/animazingpal/live-host/config', {
       method: 'POST',
-      body: JSON.stringify({ audio: {
-        ...state.config.audio,
-        outputDeviceId: device.deviceId,
-        outputDeviceLabel: device.label || 'Ausgewähltes Audiogerät'
+      body: JSON.stringify({ animaze: {
+        ...state.config.animaze,
+        audioOutputDeviceId: device.deviceId,
+        audioOutputDeviceLabel: device.label || 'Ausgewähltes Animaze-Gerät'
       } })
     });
     state.config = body.config;
     render();
-    notify(`Audiogerät gespeichert: ${device.label || device.deviceId}`);
-  }
-
-  async function runPreflight() {
+    notify(`Animaze-Ausgabegerät gespeichert: ${device.label || device.deviceId}`);
+  }  async function runPreflight() {
     const body = await request('/api/animazingpal/live-host/preflight', {
       method: 'POST',
       body: JSON.stringify(getBrowserPreflightState())
@@ -581,6 +742,280 @@
       : `TTS Probe fehlgeschlagen: ${result.error || 'unbekannt'}`, !result.success);
   }
 
+  function getSelectedHostMic() {
+    const deviceId = get('asr.deviceId');
+    return state.inputDevices.find(device => device.deviceId === deviceId) || null;
+  }
+
+  function buildLiveHostAsrConstraintList(deviceId) {
+    const constraints = [];
+    if (deviceId) {
+      const exactDevice = { deviceId: { exact: deviceId } };
+      const idealDevice = { deviceId: { ideal: deviceId } };
+      constraints.push({ label: 'genau + DSP', audio: { ...exactDevice, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      constraints.push({ label: 'genau', audio: { ...exactDevice } });
+      constraints.push({ label: 'ideal + DSP', audio: { ...idealDevice, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      constraints.push({ label: 'ideal', audio: { ...idealDevice } });
+    }
+    constraints.push({ label: 'Standard + DSP', audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    constraints.push({ label: 'Standard', audio: true });
+    return constraints;
+  }
+
+  async function requestHostAsrStream(deviceId) {
+    let lastError = null;
+    let lastMessages = [];
+    for (const attempt of buildLiveHostAsrConstraintList(deviceId)) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: attempt.audio });
+      } catch (error) {
+        lastError = error;
+        const detail = error.message || error.name || 'unknown';
+        lastMessages.push(`${attempt.label}: ${detail}`);
+      }
+    }
+    const message = lastError
+      ? `Mikrofon-Konfigurationskonflikt (${lastError.name || 'Error'}): ${lastError.message || 'unbekannt'}.`
+        + ` Versuchte Varianten: ${lastMessages.join(' | ')}`
+      : 'Mikrofon konnte nicht gestartet werden.';
+    const finalError = new Error(message);
+    finalError.name = lastError?.name || 'ConstraintsNotSatisfied';
+    finalError.code = lastError?.name || 'not-satisfied';
+    throw finalError;
+  }
+
+  function getHostMicQuery() {
+    const device = getSelectedHostMic();
+    const params = new URLSearchParams();
+    params.set('micDeviceId', get('asr.deviceId') || '');
+    params.set('micLabel', device?.label || get('asr.deviceLabel') || '');
+    params.set('micBlocked', device ? String(isUnsafeHostMic(device)) : 'false');
+    params.set('micUnsafeOverride', String(get('asr.unsafeOverride', false)));
+    return params.toString();
+  }
+
+  async function refreshAsrStatus() {
+    const body = await request(`/api/animazingpal/live-host/stt/status?${getHostMicQuery()}`);
+    state.asrStatus = body.status || {};
+    render();
+    return state.asrStatus;
+  }
+
+  async function uploadHostAsrBlob(blob, transcribeOnly = false) {
+    if (!blob || blob.size === 0) return null;
+    const form = new FormData();
+    if (blob.type === 'audio/wav') {
+      form.append('audio', blob, 'host-stt.wav');
+    } else {
+      const extension = blob.type.includes('ogg') ? 'ogg' : 'webm';
+      form.append('audio', blob, `host-stt.${extension}`);
+    }
+    form.append('transcribeOnly', transcribeOnly ? 'true' : 'false');
+    const response = await fetch(`/api/animazingpal/live-host/stt/transcribe?${getHostMicQuery()}`, {
+      method: 'POST',
+      body: form
+    });
+    const body = await response.json();
+    if (!response.ok || body.success === false) {
+      const error = body.error?.message || body.error || `HTTP ${response.status}`;
+      throw new Error(error);
+    }
+    state.asrStatus = body.diagnostics || state.asrStatus || {};
+    state.hostAsr.lastUpload = body;
+    state.hostAsr.lastTranscript = body.transcript?.text || state.hostAsr.lastTranscript;
+    state.hostAsr.lastError = null;
+    return body;
+  }
+
+  function mergeHostAsrSamples(chunks) {
+    const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const samples = new Float32Array(totalLength);
+    let offset = 0;
+    chunks.forEach(chunk => {
+      samples.set(chunk, offset);
+      offset += chunk.length;
+    });
+    return samples;
+  }
+
+  function downsampleHostAsrSamples(samples, inputRate, targetRate = 16000) {
+    if (!samples.length || !Number.isFinite(inputRate) || inputRate <= targetRate) return samples;
+    const ratio = inputRate / targetRate;
+    const length = Math.floor(samples.length / ratio);
+    const result = new Float32Array(length);
+    for (let index = 0; index < length; index += 1) {
+      const start = Math.floor(index * ratio);
+      const end = Math.min(samples.length, Math.floor((index + 1) * ratio));
+      let sum = 0;
+      for (let sourceIndex = start; sourceIndex < end; sourceIndex += 1) sum += samples[sourceIndex];
+      result[index] = sum / Math.max(1, end - start);
+    }
+    return result;
+  }
+
+  function encodeHostAsrWav(chunks, sampleRate) {
+    const samples = downsampleHostAsrSamples(mergeHostAsrSamples(chunks), sampleRate, 16000);
+    const wavSampleRate = sampleRate > 16000 ? 16000 : sampleRate;
+    const dataBytes = samples.length * 2;
+    const buffer = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buffer);
+    const writeAscii = (offset, text) => {
+      for (let index = 0; index < text.length; index += 1) view.setUint8(offset + index, text.charCodeAt(index));
+    };
+
+    writeAscii(0, 'RIFF');
+    view.setUint32(4, 36 + dataBytes, true);
+    writeAscii(8, 'WAVE');
+    writeAscii(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, wavSampleRate, true);
+    view.setUint32(28, wavSampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeAscii(36, 'data');
+    view.setUint32(40, dataBytes, true);
+
+    let offset = 44;
+    for (let index = 0; index < samples.length; index += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[index]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+
+    return buffer;
+  }
+
+  function analyzeHostAsrSignal(chunks, sampleRate) {
+    const samples = mergeHostAsrSamples(chunks);
+    if (!samples.length) return { rms: 0, peak: 0, durationMs: 0, samples: 0 };
+    let sumSquares = 0;
+    let peak = 0;
+    for (let index = 0; index < samples.length; index += 1) {
+      const value = samples[index];
+      sumSquares += value * value;
+      peak = Math.max(peak, Math.abs(value));
+    }
+    return {
+      rms: Number(Math.sqrt(sumSquares / samples.length).toFixed(5)),
+      peak: Number(peak.toFixed(5)),
+      durationMs: Math.round((samples.length / Math.max(1, sampleRate || 16000)) * 1000),
+      samples: samples.length
+    };
+  }
+
+  function shouldUploadHostAsrSegment(signal) {
+    const minSpeechMs = Number(get('asr.minSpeechMs', 300)) || 0;
+    const rmsThreshold = Number(get('asr.speechRmsThreshold', 0.008)) || 0;
+    const peakThreshold = Number(get('asr.speechPeakThreshold', 0.04)) || 0;
+    if (!signal || signal.durationMs < minSpeechMs) {
+      return { upload: false, reason: 'too-short' };
+    }
+    if (signal.rms < rmsThreshold && signal.peak < peakThreshold) {
+      return { upload: false, reason: 'silence-gated' };
+    }
+    return { upload: true, reason: 'speech-detected' };
+  }
+
+  async function startHostAsr() {
+    await save('asr');
+    await loadHostInputDevices(false);
+    const device = getSelectedHostMic();
+    if (device && isUnsafeHostMic(device) && !get('asr.unsafeOverride')) {
+      throw new Error('Ausgewaehltes Host-Mikrofon wirkt wie Loopback/Monitor. Override aktivieren oder echtes Mikrofon waehlen.');
+    }
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!navigator.mediaDevices?.getUserMedia || !AudioContextClass) {
+      throw new Error('Dieser Browser unterstuetzt getUserMedia/WebAudio nicht.');
+    }
+    const stream = await requestHostAsrStream(get('asr.deviceId'));
+    const audioContext = new AudioContextClass();
+    if (audioContext.state === 'suspended') await audioContext.resume();
+    const sourceNode = audioContext.createMediaStreamSource(stream);
+    const processorNode = audioContext.createScriptProcessor(4096, 1, 1);
+    processorNode.onaudioprocess = event => {
+      if (!state.hostAsr.recording) return;
+      const input = event.inputBuffer.getChannelData(0);
+      state.hostAsr.wavChunks.push(new Float32Array(input));
+      const output = event.outputBuffer.getChannelData(0);
+      output.fill(0);
+    };
+    sourceNode.connect(processorNode);
+    processorNode.connect(audioContext.destination);
+    state.hostAsr.stream = stream;
+    state.hostAsr.audioContext = audioContext;
+    state.hostAsr.sourceNode = sourceNode;
+    state.hostAsr.processorNode = processorNode;
+    state.hostAsr.wavSampleRate = audioContext.sampleRate;
+    state.hostAsr.wavChunks = [];
+    state.hostAsr.recording = true;
+    startHostAsrSegment();
+    await refreshAsrStatus();
+    notify('Host-STT gestartet');
+  }
+
+  function startHostAsrSegment() {
+    if (!state.hostAsr.recording || !state.hostAsr.stream) return;
+    const segmentMs = Math.max(1000, Number(get('asr.maxSegmentMs', 8000)) || 8000);
+    state.hostAsr.segmentTimer = setTimeout(() => {
+      flushHostAsrSegment();
+    }, segmentMs);
+  }
+
+  function flushHostAsrSegment() {
+    if (state.hostAsr.segmentTimer) {
+      clearTimeout(state.hostAsr.segmentTimer);
+      state.hostAsr.segmentTimer = null;
+    }
+    const chunks = state.hostAsr.wavChunks || [];
+    state.hostAsr.wavChunks = [];
+    if (state.hostAsr.recording) startHostAsrSegment();
+    if (!chunks.length) return;
+    const signal = analyzeHostAsrSignal(chunks, state.hostAsr.wavSampleRate || 16000);
+    state.hostAsr.lastSignal = signal;
+    const gate = shouldUploadHostAsrSegment(signal);
+    if (!gate.upload) {
+      state.hostAsr.lastSkip = { reason: gate.reason, signal, at: new Date().toISOString() };
+      state.hostAsr.lastError = null;
+      render();
+      return;
+    }
+    state.hostAsr.lastSkip = null;
+    const wavBuffer = encodeHostAsrWav(chunks, state.hostAsr.wavSampleRate || 16000);
+    const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+    uploadHostAsrBlob(blob, false)
+      .then(() => {
+        if (state.hostAsr.recording) render();
+      })
+      .catch(error => {
+        state.hostAsr.lastError = error.message;
+        render();
+      });
+  }
+
+  function stopHostAsr() {
+    if (state.hostAsr.segmentTimer) {
+      clearTimeout(state.hostAsr.segmentTimer);
+      state.hostAsr.segmentTimer = null;
+    }
+    const wasRecording = state.hostAsr.recording;
+    state.hostAsr.recording = false;
+    if (wasRecording) flushHostAsrSegment();
+    state.hostAsr.processorNode?.disconnect?.();
+    state.hostAsr.sourceNode?.disconnect?.();
+    state.hostAsr.audioContext?.close?.().catch(() => {});
+    state.hostAsr.stream?.getTracks?.().forEach(track => track.stop());
+    state.hostAsr.stream = null;
+    state.hostAsr.recorder = null;
+    state.hostAsr.audioContext = null;
+    state.hostAsr.sourceNode = null;
+    state.hostAsr.processorNode = null;
+    state.hostAsr.wavChunks = [];
+    render();
+    notify('Host-STT gestoppt');
+  }
+
   function startLiveHostHealthRefresh() {
     if (state.healthTimer) clearInterval(state.healthTimer);
     state.healthTimer = setInterval(() => refreshLiveHostHealth().catch(error => notify(error.message, true)), LIVE_HOST_HEALTH_REFRESH_MS);
@@ -625,6 +1060,7 @@
     if (!id) return notify('Bundle-ID fehlt', true);
     const bundle = {
       id, name: document.getElementById('bundleName').value.trim() || id,
+      sidekickName: document.getElementById('bundleSidekickName').value.trim(),
       avatarName: document.getElementById('bundleAvatar').value,
       personalityId: document.getElementById('bundlePersonality').value,
       voiceId: document.getElementById('bundleVoice').value,
@@ -645,11 +1081,35 @@
   function editBundle(id) {
     const bundle = state.config.avatarBundles.find(item => item.id === id);
     if (!bundle) return;
-    for (const [field, value] of Object.entries({ bundleId: bundle.id, bundleName: bundle.name, bundleAvatar: bundle.avatarName, bundlePersonality: bundle.personalityId, bundleVoice: bundle.voiceId, bundleEmotion: bundle.emotion, bundlePitch: bundle.pitch, bundleVolume: bundle.volume, bundleSpeed: bundle.speed, bundlePriority: bundle.priority, bundleGiftNames: (bundle.giftNames || []).join(', ') })) {
+    for (const [field, value] of Object.entries({ bundleId: bundle.id, bundleName: bundle.name, bundleSidekickName: bundle.sidekickName, bundleAvatar: bundle.avatarName, bundlePersonality: bundle.personalityId, bundleVoice: bundle.voiceId, bundleEmotion: bundle.emotion, bundlePitch: bundle.pitch, bundleVolume: bundle.volume, bundleSpeed: bundle.speed, bundlePriority: bundle.priority, bundleGiftNames: (bundle.giftNames || []).join(', ') })) {
       const element = document.getElementById(field); if (element) element.value = value ?? '';
     }
     const gifts = new Set(bundle.giftIds || bundle.gifts || []);
     for (const option of document.getElementById('bundleGifts').options) option.selected = gifts.has(option.value);
+  }
+
+  async function runGreetingWarmup() {
+    const streamerId = document.getElementById('greetingWarmupStreamer')?.value?.trim() || get('viewerMemory.streamerId') || get('source.username') || 'pupcid';
+    const limit = Math.max(1, Math.min(100, Number(document.getElementById('greetingWarmupLimit')?.value || 20)));
+    const variants = Math.max(1, Math.min(3, Number(document.getElementById('greetingWarmupVariants')?.value || 3)));
+    state.greetingWarmup.running = true;
+    state.greetingWarmup.lastError = null;
+    render();
+    try {
+      const result = await request('/api/animazingpal/live-host/greetings/warm', {
+        method: 'POST',
+        body: JSON.stringify({ streamerId, limit, variants })
+      });
+      state.greetingWarmup.lastResult = result;
+      state.greetingWarmup.lastError = null;
+      notify(`Begrüßungs-Warmup: ${result.generated || 0} Varianten generiert`);
+    } catch (error) {
+      state.greetingWarmup.lastError = error.message;
+      notify(error.message, true);
+    } finally {
+      state.greetingWarmup.running = false;
+      render();
+    }
   }
 
   function bind() {
@@ -675,11 +1135,20 @@
         notify(`Lesend mit @${result.username} verbunden`);
       } catch (error) { notify(error.message, true); }
     });
+    document.querySelector('[data-greeting-warmup]')?.addEventListener('click', () => runGreetingWarmup().catch(error => notify(error.message, true)));
     document.getElementById('liveHostPersonality')?.addEventListener('change', event => {
       if (!event.target.value) return;
       request('/api/animazingpal/brain/personality/set', { method: 'POST', body: JSON.stringify({ personality: event.target.value }) }).then(() => notify('Persönlichkeit aktiviert')).catch(error => notify(error.message, true));
     });
     document.querySelector('[data-refresh-devices]')?.addEventListener('click', () => loadDevices().then(render));
+    document.querySelector('[data-refresh-input-devices]')?.addEventListener('click', () => loadHostInputDevices(true).then(render));
+    document.querySelector('[data-asr-status]')?.addEventListener('click', () => refreshAsrStatus().then(() => notify('Host-STT Status aktualisiert')).catch(error => notify(error.message, true)));
+    document.querySelector('[data-asr-start]')?.addEventListener('click', () => startHostAsr().catch(error => {
+      state.hostAsr.lastError = error.message;
+      render();
+      notify(error.message, true);
+    }));
+    document.querySelector('[data-asr-stop]')?.addEventListener('click', stopHostAsr);
     document.querySelector('[data-refresh-livehost-health]')?.addEventListener('click', () => refreshLiveHostHealth().catch(error => notify(error.message, true)));
     document.querySelector('[data-movement-test]')?.addEventListener('click', () => runMovementTest().catch(error => notify(error.message, true)));
     document.querySelector('[data-tts-probe]')?.addEventListener('click', () => runTtsProbe().catch(error => notify(error.message, true)));
@@ -720,6 +1189,8 @@
       state.personalities = (personalities.personalities || []).map(item => ({ id: item.name || item.id, name: item.displayName || item.name || item.id }));
       normalizeStatus(status);
       await loadDevices();
+      await loadHostInputDevices(false);
+      state.asrStatus = await request('/api/animazingpal/live-host/stt/status').then(body => body.status || {}).catch(() => ({}));
       state.loaded = true;
       render();
       startLiveHostHealthRefresh();
@@ -729,9 +1200,13 @@
   }
 
   document.addEventListener('DOMContentLoaded', () => {
+    document.querySelector('[data-tab="settings"]')?.addEventListener('click', initialize);
     document.querySelector('[data-tab="livehost"]')?.addEventListener('click', initialize);
     window.addEventListener('animazingpal:tts-playback-state', () => {
       if (state.loaded) render();
     });
   });
 }());
+
+
+

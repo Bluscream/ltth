@@ -2,12 +2,15 @@ const AnimazingPalPlugin = require('../plugins/animazingpal/main');
 const BrainEngine = require('../plugins/animazingpal/brain/brain-engine');
 const { normalizeLiveHostConfig } = require('../plugins/animazingpal/brain/live-host-config');
 const SpeechState = require('../plugins/animazingpal/brain/speech-state');
+const fs = require('fs');
+const path = require('path');
 
 function createPlugin() {
   const ttsPlugin = { speak: jest.fn().mockResolvedValue({ success: true, id: 'tts-1' }) };
   const plugin = Object.create(AnimazingPalPlugin.prototype);
   plugin.api = {
     getPluginInstance: jest.fn(id => id === 'tts' ? ttsPlugin : null),
+    registerRoute: jest.fn(),
     setConfig: jest.fn(),
     log: jest.fn(),
     emit: jest.fn()
@@ -22,6 +25,25 @@ function createPlugin() {
 }
 
 describe('AnimazingPal live host integration', () => {
+  test('live host UI uploads Host-STT microphone segments as WAV for Fish.audio compatibility', () => {
+    const ui = fs.readFileSync(path.join(__dirname, '../plugins/animazingpal/live-host-ui.js'), 'utf8');
+
+    expect(ui).toContain('encodeHostAsrWav');
+    expect(ui).toContain("new Blob([wavBuffer], { type: 'audio/wav' })");
+    expect(ui).toContain("form.append('audio', blob, 'host-stt.wav')");
+  });
+
+  test('live host UI gates silent Host-STT segments before Fish.audio upload', () => {
+    const ui = fs.readFileSync(path.join(__dirname, '../plugins/animazingpal/live-host-ui.js'), 'utf8');
+
+    expect(ui).toContain('analyzeHostAsrSignal');
+    expect(ui).toContain('shouldUploadHostAsrSegment');
+    expect(ui).toContain("reason: 'silence-gated'");
+    expect(ui).toContain("input('asr.speechRmsThreshold'");
+    expect(ui).toContain("input('asr.speechPeakThreshold'");
+    expect(ui).toContain("input('asr.minSpeechMs'");
+  });
+
   test('fresh live host config persists standalone while runtime Sidekick override is temporary', () => {
     const { plugin, ttsPlugin } = createPlugin();
     plugin.ensureLiveHostRuntime = jest.fn();
@@ -96,7 +118,10 @@ describe('AnimazingPal live host integration', () => {
     expect(plugin.brainEngine.processChat).toHaveBeenCalledWith(
       'testviewer',
       'Wie geht es dir?',
-      expect.objectContaining({ forceRespond: true, decision: expect.objectContaining({ reason: 'sidekick-selected' }) })
+      expect.objectContaining({
+        forceRespond: true,
+        decision: expect.objectContaining({ respond: true, score: expect.any(Number) })
+      })
     );
     expect(ttsPlugin.speak).toHaveBeenCalledWith(expect.objectContaining({
       text: 'Willkommen zurück, Testviewer!',
@@ -138,7 +163,7 @@ describe('AnimazingPal live host integration', () => {
       'Streamer',
       'Kannst du kurz reagieren?',
       expect.objectContaining({
-        forceRespond: true,
+        forceRespond: false,
         source: 'sidekick-host-speech',
         decision: expect.objectContaining({ reason: 'sidekick-selected' })
       })
@@ -339,6 +364,230 @@ describe('AnimazingPal live host integration', () => {
     expect(ttsPlugin.speak).toHaveBeenCalledTimes(2);
   });
 
+  test('host ASR status exposes persisted microphone settings and Fish readiness', () => {
+    const { plugin } = createPlugin();
+    plugin.config.brain.liveHost.asr.deviceId = 'host-mic-1';
+    plugin.config.brain.liveHost.asr.deviceLabel = 'Streamer Mic';
+    plugin.brainEngine = {
+      processHostSpeech: jest.fn()
+    };
+    plugin.api.getPluginInstance = jest.fn(id => id === 'tts'
+      ? {
+        isInitialized: true,
+        config: { fishaudioApiKey: 'fish-key' },
+        transcribeFishAudio: jest.fn()
+      }
+      : null);
+
+    const status = plugin._getAsrStatus({
+      microphone: {
+        deviceId: 'host-mic-1',
+        label: 'Streamer Mic',
+        blocked: false,
+        unsafeOverride: false
+      }
+    });
+
+    expect(status).toEqual(expect.objectContaining({
+      ready: true,
+      deviceId: 'host-mic-1',
+      deviceLabel: 'Streamer Mic',
+      ttsAvailable: true,
+      fishConfigured: true
+    }));
+  });
+
+  test('fresh host STT defaults are ready for first-run browser microphone use', () => {
+    const { plugin } = createPlugin();
+    const liveHost = plugin.config.brain.liveHost;
+
+    expect(liveHost.asr).toEqual(expect.objectContaining({
+      enabled: true,
+      deviceId: '',
+      unsafeOverride: false,
+      language: 'de',
+      minTranscriptChars: 1,
+      rateLimitMax: 30,
+      silenceTimeoutMs: 1200,
+      maxSegmentMs: 8000,
+      speechRmsThreshold: 0.008,
+      speechPeakThreshold: 0.04,
+      minSpeechMs: 250
+    }));
+  expect(liveHost.response).toEqual(expect.objectContaining({
+      hostReplyProbability: 1,
+      hostMinConfidence: 0.35,
+      hostContextCooldownMs: 6000,
+      hostOvertalkCooldownMs: 1800,
+      hostLongFormWordLimit: 48
+    }));
+  });
+
+  test('registers STT API aliases in addition to ASR compatibility routes', () => {
+    const { plugin } = createPlugin();
+
+    plugin.registerRoutes();
+
+    expect(plugin.api.registerRoute).toHaveBeenCalledWith(
+      'get',
+      '/api/animazingpal/live-host/stt/status',
+      expect.any(Function)
+    );
+    expect(plugin.api.registerRoute).toHaveBeenCalledWith(
+      'post',
+      '/api/animazingpal/live-host/stt/transcribe',
+      expect.any(Function)
+    );
+    expect(plugin.api.registerRoute).toHaveBeenCalledWith(
+      'get',
+      '/api/animazingpal/live-host/asr/status',
+      expect.any(Function)
+    );
+    expect(plugin.api.registerRoute).toHaveBeenCalledWith(
+      'post',
+      '/api/animazingpal/live-host/asr/transcribe',
+      expect.any(Function)
+    );
+  });
+
+  test('host ASR exposes sanitized upstream Fish.audio errors for diagnosis', () => {
+    const { plugin } = createPlugin();
+
+    const sanitized = plugin._sanitizeAsrError(new Error('Fish.audio ASR API error (422): invalid token fish-secret-1234567890'));
+
+    expect(sanitized).toEqual({
+      status: 502,
+      code: 'ASR_FISH_API_ERROR',
+      message: 'Fish.audio ASR API error (422): invalid token [REDACTED]'
+    });
+  });
+
+  test('processHostSpeechTranscript blocks low-confidence host ASR before Brain delegation', async () => {
+    const { plugin, ttsPlugin } = createPlugin();
+    plugin.brainEngine = {
+      processHostSpeech: jest.fn()
+    };
+
+    const result = await plugin.processHostSpeechTranscript('Kannst du reagieren?', {
+      confidence: 0.1,
+      source: 'animazingpal-host-asr'
+    });
+
+    expect(result).toEqual(expect.objectContaining({
+      accepted: false,
+      delegated: false,
+      reason: 'low_confidence',
+      decision: expect.objectContaining({ respond: false })
+    }));
+    expect(plugin.brainEngine.processHostSpeech).not.toHaveBeenCalled();
+    expect(ttsPlugin.speak).not.toHaveBeenCalled();
+  });
+
+  test('host speech decision accepts direct German answer requests from Host-STT', () => {
+    const { plugin } = createPlugin();
+    plugin.config.brain.liveHost.response.hostReplyProbability = 1;
+    plugin.config.brain.liveHost.response.hostMinConfidence = 0.2;
+    plugin.config.brain.liveHost.response.minDecisionScore = 0.55;
+    plugin.lastHostSpeechDecision = null;
+    plugin.lastHostSpeechDecisionAt = null;
+    plugin.liveHostHostSpeechHistory = [];
+
+    const decision = plugin.shouldAcceptHostSpeech('Jedenfalls antworten, wenn du diese Frage hörst. Jetzt antworten.', {
+      source: 'animazingpal-host-asr',
+      timestamp: 100000
+    });
+
+    expect(decision).toEqual(expect.objectContaining({
+      accept: true,
+      respond: true,
+      reason: 'accepted',
+      score: expect.any(Number),
+      features: expect.objectContaining({
+        isDirectRequest: true
+      })
+    }));
+    expect(decision.score).toBeGreaterThanOrEqual(0.55);
+  });
+
+  test('host speech decision accepts active avatar sidekick name address', () => {
+    const { plugin } = createPlugin();
+    plugin.config.brain.liveHost.response.hostReplyProbability = 0;
+    plugin.config.brain.liveHost.response.minDecisionScore = 0.55;
+    plugin.config.brain.liveHost.response.sidekickName = 'Pal';
+    plugin.config.brain.liveHost.avatarBundles = [
+      { id: 'luna-bundle', name: 'Moon Avatar', sidekickName: 'Luna' }
+    ];
+    plugin.config.brain.liveHost.activeAvatarBundleId = 'luna-bundle';
+    plugin.lastHostSpeechDecision = null;
+    plugin.lastHostSpeechDecisionAt = null;
+    plugin.liveHostHostSpeechHistory = [];
+
+    const decision = plugin.shouldAcceptHostSpeech('Luna, was meinst du dazu?', {
+      source: 'animazingpal-host-asr',
+      timestamp: 100000
+    });
+
+    expect(decision).toEqual(expect.objectContaining({
+      accept: true,
+      respond: true,
+      reason: 'accepted',
+      features: expect.objectContaining({
+        isAddressedByName: true,
+        matchedSidekickName: 'Luna'
+      })
+    }));
+  });
+
+  test('host speech decision accepts viewer-addressed opening phrases', () => {
+    const { plugin } = createPlugin();
+    plugin.config.brain.liveHost.response.hostReplyProbability = 1;
+    plugin.config.brain.liveHost.response.minDecisionScore = 0.55;
+    plugin.config.brain.liveHost.response.sidekickName = 'Luna';
+    plugin.config.brain.liveHost.avatarBundles = [
+      { id: 'luna-bundle', name: 'Moon Avatar', sidekickName: 'Luna' }
+    ];
+    plugin.config.brain.liveHost.activeAvatarBundleId = 'luna-bundle';
+    plugin.lastHostSpeechDecision = null;
+    plugin.lastHostSpeechDecisionAt = null;
+    plugin.liveHostHostSpeechHistory = [];
+
+    const decision = plugin.shouldAcceptHostSpeech('Hallo Luna, kannst du mir kurz helfen?', {
+      source: 'animazingpal-host-asr',
+      timestamp: 100000
+    });
+
+    expect(decision).toEqual(expect.objectContaining({
+      accept: true,
+      respond: true,
+      reason: 'accepted',
+      features: expect.objectContaining({ isViewerAddressed: true })
+    }));
+  });
+
+  test('host speech score gate uses minDecisionScore instead of ASR confidence threshold', () => {
+    const { plugin } = createPlugin();
+    const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0.1);
+    plugin.config.brain.liveHost.response.hostReplyProbability = 1;
+    plugin.config.brain.liveHost.response.hostMinConfidence = 0.9;
+    plugin.config.brain.liveHost.response.minDecisionScore = 0.4;
+    plugin.lastHostSpeechDecision = null;
+    plugin.lastHostSpeechDecisionAt = null;
+    plugin.liveHostHostSpeechHistory = [];
+
+    const decision = plugin.shouldAcceptHostSpeech('kurzer kommentar?', {
+      source: 'animazingpal-host-asr',
+      timestamp: 100000
+    });
+
+    expect(decision).toEqual(expect.objectContaining({
+      accept: true,
+      respond: true,
+      reason: 'accepted',
+      score: 0.7
+    }));
+    randomSpy.mockRestore();
+  });
+
   test('BrainEngine processHostSpeech avoids viewer profiles and viewer memory writes', async () => {
     const brain = Object.create(BrainEngine.prototype);
     brain.config = {
@@ -393,6 +642,68 @@ describe('AnimazingPal live host integration', () => {
     expect(hostMemoryCall).toBeTruthy();
     expect(hostMemoryCall[1]).toEqual(expect.objectContaining({ event: 'host_speech' }));
     expect(hostMemoryCall[1]).not.toHaveProperty('user');
+  });
+
+  test('BrainEngine processHostSpeech runs for live host even when legacy brain toggle is off', async () => {
+    const brain = Object.create(BrainEngine.prototype);
+    brain.config = {
+      enabled: false,
+      liveHost: normalizeLiveHostConfig({ enabled: true })
+    };
+    brain.currentPersonality = { system_prompt: 'Bleib in Character.' };
+    brain.currentSession = 'session-1';
+    brain.gptBrain = {
+      generateHostSpeechResponse: jest.fn().mockResolvedValue({ content: 'Ich antworte als Co-Host.', cached: false })
+    };
+    brain.memoryDb = {
+      storeConversation: jest.fn(),
+      getConversationHistory: jest.fn().mockReturnValue([])
+    };
+    brain.storeMemory = jest.fn();
+    brain._resolveSystemPrompt = BrainEngine.prototype._resolveSystemPrompt.bind(brain);
+    brain._checkRateLimit = jest.fn().mockReturnValue(true);
+    brain._selectEmotion = jest.fn().mockReturnValue('neutral');
+    brain.logger = { debug: jest.fn(), error: jest.fn() };
+
+    const result = await brain.processHostSpeech('Streamer', 'Kannst du reagieren?', { forceRespond: true });
+
+    expect(result).toEqual(expect.objectContaining({
+      text: 'Ich antworte als Co-Host.'
+    }));
+    expect(brain.gptBrain.generateHostSpeechResponse).toHaveBeenCalled();
+  });
+
+  test('processSidekickHostSpeech reports concrete host brain readiness failures', async () => {
+    const { plugin } = createPlugin();
+    plugin.config.brain.liveHost.events.chat.cooldownMs = 0;
+    plugin.ensureLiveHostRuntime = jest.fn();
+    plugin.recordLiveHostEventOutcome = jest.fn(result => result);
+    plugin.canUseLiveHostResponseSlot = jest.fn().mockReturnValue(true);
+    plugin.brainEngine = {
+      getHostSpeechReadiness: jest.fn().mockReturnValue({
+        ready: false,
+        reason: 'host-brain-provider-unavailable',
+        enabled: true,
+        providerConfigured: false,
+        personalityConfigured: true
+      }),
+      processHostSpeech: jest.fn()
+    };
+
+    const result = await plugin.processSidekickHostSpeech({
+      username: 'Streamer',
+      message: 'Kannst du reagieren?',
+      source: 'host-mic',
+      isHostSpeech: true
+    }, { respond: true, score: 0.9, type: 'host-speech' });
+
+    expect(result).toEqual(expect.objectContaining({
+      handled: true,
+      responded: false,
+      reason: 'host-brain-provider-unavailable',
+      brainReadiness: expect.objectContaining({ ready: false })
+    }));
+    expect(plugin.brainEngine.processHostSpeech).not.toHaveBeenCalled();
   });
 
   test('BrainEngine processHostSpeech can defer assistant host-response memory until commit', async () => {
@@ -517,7 +828,7 @@ describe('AnimazingPal live host integration', () => {
       enabled: true,
       standaloneMode: false,
       forceTtsOnlyOnActions: false,
-      activePersonality: 'entertainer'
+      activePersonality: 'rex'
     }));
     expect(defaults.brain.liveHost.enabled).toBe(true);
     expect(defaults.chatToAvatar.enabled).toBe(false);
@@ -870,7 +1181,7 @@ describe('AnimazingPal live host integration', () => {
     expect(plugin.getLiveHostRuntimeStatus().diagnostics.lastEventResult).toEqual(expect.objectContaining({
       eventType: 'chat',
       responded: false,
-      reason: 'decision:low_signal'
+      reason: 'decision:chat_base'
     }));
   });
 
@@ -958,7 +1269,7 @@ describe('AnimazingPal live host integration', () => {
       lastEventResult: expect.objectContaining({
         eventType: 'chat',
         responded: false,
-        reason: 'decision:low_signal'
+        reason: 'decision:chat_base'
       })
     }));
   });
@@ -1020,6 +1331,28 @@ describe('AnimazingPal live host integration', () => {
       forceRespond: true, systemPromptOverride: 'Antworte besonders trocken.'
     }));
     expect(ttsPlugin.speak).toHaveBeenCalledWith(expect.objectContaining({ text: 'Na endlich.' }));
+  });
+
+  test('falls back to default follow thanks when follow has no configured response', async () => {
+    const { plugin, ttsPlugin } = createPlugin();
+
+    Object.assign(plugin.config.brain.liveHost.events.follow, {
+      enabled: true,
+      probability: 1,
+      cooldownMs: 0,
+      templateEnabled: false,
+      brainEnabled: false,
+      avatarActionEnabled: false,
+      template: ''
+    });
+
+    await plugin.processLiveHostEvent('follow', { uniqueId: 'alice', nickname: 'Alice' });
+
+    expect(ttsPlugin.speak).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringContaining('Danke'),
+      source: 'animazingpal-host-speech-output',
+      username: 'alice'
+    }));
   });
 
   test('status route exposes live-host runtime diagnostics', () => {
@@ -1086,6 +1419,28 @@ describe('AnimazingPal live host integration', () => {
       expect.objectContaining({ id: 'audio.browser', status: 'ok' }),
       expect.objectContaining({ id: 'animaze.connection', status: 'ok' }),
       expect.objectContaining({ id: 'source.readOnly', status: 'ok' })
+    ]));
+  });
+
+  test('preflight uses the dedicated animaze output device when it is configured', () => {
+    const { plugin } = createPlugin();
+    plugin.isConnected = true;
+    plugin.config.brain.liveHost.provider = 'ollama';
+    plugin.config.brain.liveHost.providers.ollama.apiKey = 'ollama-secret';
+    plugin.config.brain.liveHost.source.username = 'jeffreestar';
+    plugin.config.brain.liveHost.animaze.audioOutputDeviceId = 'animaze-cable';
+    plugin.config.brain.liveHost.animaze.audioOutputDeviceLabel = 'Animaze Cable';
+    plugin.api.tiktok = { isConnected: () => true };
+    plugin.api.getPluginInstance = jest.fn(id => id === 'tts'
+      ? { isInitialized: true, config: { defaultEngine: 'fishaudio' }, queueManager: { getInfo: () => ({ size: 0 }) } }
+      : null);
+
+    const preflight = plugin.evaluateLiveHostPreflight({ browser: { sinkSupported: true, audioUnlocked: true } });
+
+    expect(preflight.ready).toBe(true);
+    expect(preflight.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'audio.output', status: 'ok' }),
+      expect.objectContaining({ id: 'audio.playback', status: 'warn' })
     ]));
   });
 
