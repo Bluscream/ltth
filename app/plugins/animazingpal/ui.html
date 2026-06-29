@@ -156,16 +156,16 @@
     </div>
 
     <!-- Tabs -->
-    <div class="flex border-b border-gray-700 mb-4">
+    <div class="flex flex-wrap gap-1 border-b border-gray-700 mb-4 overflow-x-auto pb-1" data-animazingpal-tabs>
       <div class="tab active" data-tab="overview">Übersicht</div>
       <div class="tab" data-tab="emotes">Emotes & Aktionen</div>
       <div class="tab" data-tab="gifts">Gift Mappings</div>
       <div class="tab" data-tab="events">Event Aktionen</div>
       <div class="tab" data-tab="logicmatrix">Logic Matrix</div>
-      <div class="tab" data-tab="chatpal">ChatPal</div>
       <div class="tab" data-tab="personalities">Persönlichkeiten</div>
       <div class="tab" data-tab="memories">Erinnerungen</div>
       <div class="tab" data-tab="viewerbase">Viewerbase</div>
+      <div class="tab" data-tab="livehost">Live Host</div>
       <div class="tab" data-tab="settings">Einstellungen</div>
     </div>
 
@@ -274,6 +274,29 @@
           <button class="btn btn-success" data-action="add-gift-mapping">+ Mapping hinzufügen</button>
         </div>
         <p class="text-gray-400 mb-4">Verknüpfe TikTok Geschenke mit Animaze Aktionen</p>
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4 rounded-lg border border-gray-700 bg-gray-900/60 p-3">
+          <label class="block md:col-span-2">
+            <span class="text-gray-400 text-sm">Gift aus Katalog</span>
+            <select class="select" id="giftMappingGift">
+              <option value="">Gift aus Katalog wÃ¤hlen...</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-gray-400 text-sm">Aktionstyp</span>
+            <select class="select" id="giftMappingActionType">
+              <option value="emote">Emote</option>
+              <option value="specialAction">Spezialaktion</option>
+              <option value="pose">Pose</option>
+              <option value="idle">Idle Animation</option>
+            </select>
+          </label>
+          <label class="block">
+            <span class="text-gray-400 text-sm">Aktion</span>
+            <select class="select" id="giftMappingActionValue">
+              <option value="">AuswÃ¤hlen...</option>
+            </select>
+          </label>
+        </div>
         <div id="giftMappingsList" class="space-y-3">
           <p class="text-gray-400">Keine Gift Mappings konfiguriert</p>
         </div>
@@ -308,7 +331,7 @@
               </select>
             </div>
             <div>
-              <label class="text-gray-400 text-sm">ChatPal Nachricht (optional)</label>
+                  <label class="text-gray-400 text-sm">Fallback-/Aktionsnachricht (optional)</label>
               <input type="text" class="input" id="followChatMessage" placeholder="{username} folgt jetzt!">
             </div>
             <div>
@@ -347,7 +370,7 @@
               </select>
             </div>
             <div>
-              <label class="text-gray-400 text-sm">ChatPal Nachricht (optional)</label>
+                  <label class="text-gray-400 text-sm">Fallback-/Aktionsnachricht (optional)</label>
               <input type="text" class="input" id="shareChatMessage" placeholder="Danke fürs Teilen, {username}!">
             </div>
             <div>
@@ -386,7 +409,7 @@
               </select>
             </div>
             <div>
-              <label class="text-gray-400 text-sm">ChatPal Nachricht (optional)</label>
+                  <label class="text-gray-400 text-sm">Fallback-/Aktionsnachricht (optional)</label>
               <input type="text" class="input" id="subscribeChatMessage" placeholder="Vielen Dank für das Abo, {username}!">
             </div>
             <div>
@@ -464,7 +487,7 @@
               </select>
             </div>
             <div>
-              <label class="text-gray-400 text-sm">ChatPal Nachricht (optional)</label>
+                  <label class="text-gray-400 text-sm">Fallback-/Aktionsnachricht (optional)</label>
               <input type="text" class="input" id="giftChatMessage" placeholder="Wow, danke {username} für {giftName}!">
             </div>
             <div>
@@ -503,7 +526,7 @@
               </select>
             </div>
             <div>
-              <label class="text-gray-400 text-sm">ChatPal Nachricht (optional)</label>
+                  <label class="text-gray-400 text-sm">Fallback-/Aktionsnachricht (optional)</label>
               <input type="text" class="input" id="chatChatMessage" placeholder="Danke für deinen Chat, {username}!">
             </div>
             <div>
@@ -565,50 +588,6 @@
             <div class="bg-gray-800 rounded-lg p-4">
               <pre id="testLogicMatrixOutput" class="text-sm text-gray-300 whitespace-pre-wrap"></pre>
             </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Tab Content: ChatPal -->
-    <div id="tab-chatpal" class="tab-content hidden">
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <!-- Chat Settings -->
-        <div class="card">
-          <h2 class="text-xl font-bold mb-4">💬 Chat zu Avatar</h2>
-          <div class="space-y-3">
-            <label class="flex items-center gap-2">
-              <input type="checkbox" id="chatEnabled">
-              <span>TikTok Chat an ChatPal weiterleiten</span>
-            </label>
-            <label class="flex items-center gap-2">
-              <input type="checkbox" id="chatUseEcho">
-              <span>Nur TTS (keine KI-Antwort)</span>
-            </label>
-            <div>
-              <label class="text-gray-400 text-sm">Prefix</label>
-              <input type="text" class="input" id="chatPrefix" placeholder="[TikTok]">
-            </div>
-            <div>
-              <label class="text-gray-400 text-sm">Max. Zeichenlänge</label>
-              <input type="number" class="input" id="chatMaxLength" value="200" min="50" max="500">
-            </div>
-          </div>
-        </div>
-
-        <!-- Manual ChatPal -->
-        <div class="card">
-          <h2 class="text-xl font-bold mb-4">🗣️ ChatPal Nachricht senden</h2>
-          <div class="space-y-3">
-            <div>
-              <label class="text-gray-400 text-sm">Nachricht</label>
-              <textarea class="input" id="chatpalMessage" rows="3" placeholder="Schreibe eine Nachricht an ChatPal..."></textarea>
-            </div>
-            <label class="flex items-center gap-2">
-              <input type="checkbox" id="chatpalUseEcho">
-              <span>Nur TTS (Echo-Modus)</span>
-            </label>
-            <button class="btn btn-primary w-full" data-action="send-chatpal">📤 Senden</button>
           </div>
         </div>
       </div>
@@ -859,6 +838,15 @@
       </div>
     </div>
 
+    <!-- Tab Content: Live Host -->
+    <div id="tab-livehost" class="tab-content hidden">
+      <div id="liveHostSettings">
+        <div class="card">
+          <p class="text-gray-400">Live-Host-Einstellungen werden geladen...</p>
+        </div>
+      </div>
+    </div>
+
     <!-- Tab Content: Settings -->
     <div id="tab-settings" class="tab-content hidden">
       <div class="card">
@@ -880,6 +868,18 @@
           <div id="settingsPortRow">
             <label class="text-gray-400 text-sm">Port</label>
             <input type="number" class="input" id="settingsPort" value="9000">
+          </div>
+          <div>
+            <label class="text-gray-400 text-sm">Reconnect-Verzögerung (ms)</label>
+            <input type="number" class="input" id="settingsReconnectDelay" min="0" max="60000" value="5000">
+          </div>
+          <div>
+            <label class="text-gray-400 text-sm">Max. Reconnect-Versuche (0 = unbegrenzt)</label>
+            <input type="number" class="input" id="settingsMaxReconnectAttempts" min="0" max="100" value="0">
+          </div>
+          <div>
+            <label class="text-gray-400 text-sm">Verbindungs-Timeout (ms)</label>
+            <input type="number" class="input" id="settingsConnectionTimeoutMs" min="1000" max="120000" value="10000">
           </div>
           <div id="settingsAuthTokenRow" class="hidden md:col-span-2">
             <label class="text-gray-400 text-sm">VTube Studio Auth Token</label>
@@ -943,22 +943,6 @@
         </div>
       </div>
 
-      <div class="card mt-4">
-        <h2 class="text-xl font-bold mb-4">🧠 Brain Einstellungen</h2>
-        <div class="space-y-3">
-          <label class="flex items-center gap-2">
-            <input type="checkbox" id="standaloneMode">
-            <span>Standalone Mode</span>
-            <span class="text-xs text-gray-500 ml-2">(ChatPal unabhängig nutzen)</span>
-          </label>
-          <label class="flex items-center gap-2">
-            <input type="checkbox" id="forceTtsOnlyOnActions">
-            <span>Force TTS-Only on Actions</span>
-            <span class="text-xs text-gray-500 ml-2">(Nur TTS für Event-Aktionen erzwingen)</span>
-          </label>
-        </div>
-        <button class="btn btn-primary mt-4" id="saveBrainSettingsBtn">💾 Brain Einstellungen speichern</button>
-      </div>
     </div>
 
     <!-- Toast Notification -->
@@ -967,6 +951,10 @@
     </div>
   </div>
 
+  <audio id="animazingpal-tts-audio"></audio>
+  <script src="/js/audio-unlock.js"></script>
+  <script src="/js/tts-output-router.js"></script>
   <script src="/plugins/animazingpal/ui.js"></script>
+  <script src="/plugins/animazingpal/live-host-ui.js"></script>
 </body>
 </html>

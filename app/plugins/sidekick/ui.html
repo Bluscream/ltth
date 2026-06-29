@@ -320,6 +320,48 @@
       color: #666;
     }
 
+    .help-text {
+      color: #aaa;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .asr-warning {
+      background: rgba(255, 152, 0, 0.12);
+      border: 1px solid #ff9800;
+      border-radius: 5px;
+      color: #ffd08a;
+      padding: 10px;
+      margin-top: 10px;
+    }
+
+    .asr-error {
+      color: #ff8a80;
+    }
+
+    .asr-ok {
+      color: #8bc34a;
+    }
+
+    .asr-muted {
+      color: #aaa;
+    }
+
+    .asr-meter {
+      height: 8px;
+      background: #1a1a2e;
+      border-radius: 4px;
+      overflow: hidden;
+      min-width: 160px;
+    }
+
+    .asr-meter-fill {
+      height: 100%;
+      width: 0%;
+      background: #4CAF50;
+      transition: width 0.1s linear;
+    }
+
     @media (max-width: 768px) {
       .grid {
         grid-template-columns: 1fr;
@@ -341,7 +383,7 @@
       🤖 Sidekick
       <span id="status-badge" class="badge badge-success">Active</span>
     </h1>
-    <p style="color: #aaa; margin-bottom: 20px;">Intelligenter Stream-Assistent mit Animaze Integration</p>
+    <p style="color: #aaa; margin-bottom: 20px;">Intelligenter Stream-Assistent mit AnimazingPal + Fish.audio Delegation</p>
 
     <div class="tabs">
       <button class="tab active" data-tab="status">Status</button>
@@ -358,7 +400,7 @@
           <h3>🔌 Verbindungen</h3>
           <div class="inline-row" style="margin-top: 15px;">
             <span class="status-indicator" id="animaze-status-indicator"></span>
-            <span>Animaze: <span id="animaze-status-text">Disconnected</span></span>
+            <span>AnimazingPal: <span id="animaze-status-text">Disconnected</span></span>
           </div>
           <div class="inline-row" style="margin-top: 10px;">
             <button id="btn-connect" class="btn-primary">Verbinden</button>
@@ -386,6 +428,87 @@
               <button id="btn-test" class="btn-primary">Senden</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div class="card" id="host-asr-panel">
+        <h3>🎙️ Host-Mic / Fish ASR</h3>
+        <p class="help-text" style="margin-bottom: 15px;">
+          Hört auf ein echtes Host-Mikrofon, sendet kurze Sprachsegmente an Fish.audio ASR und gibt erkannte Host-Sprache an die Sidekick-Konversation weiter.
+          Wähle nicht den CABLE-/Loopback-Ausgang, sonst kann Feedback entstehen.
+        </p>
+        <div class="grid">
+          <div>
+            <div class="form-group">
+              <label for="host-asr-enabled">
+                <input type="checkbox" id="host-asr-enabled"> ASR Listening im Browser aktivieren
+              </label>
+            </div>
+            <div class="inline-row">
+              <button id="btn-asr-permission" class="btn-primary">Mikrofon erlauben / Geräte laden</button>
+              <button id="btn-asr-refresh" class="btn-secondary">Status aktualisieren</button>
+              <button id="btn-asr-test" class="btn-warning">Test-Aufnahme starten</button>
+            </div>
+            <div class="form-group" style="margin-top: 15px;">
+              <label for="host-asr-device">Audio-Eingabegerät</label>
+              <select id="host-asr-device">
+                <option value="">Geräte laden...</option>
+              </select>
+            </div>
+            <div id="host-asr-device-warning" class="asr-warning" style="display: none;"></div>
+            <div class="form-group" style="margin-top: 10px;">
+              <label for="host-asr-unsafe-override">
+                <input type="checkbox" id="host-asr-unsafe-override"> Ich verstehe: dieses Gerät kann Loopback/Feedback verursachen
+              </label>
+            </div>
+          </div>
+          <div>
+            <div class="grid">
+              <div class="form-group">
+                <label for="host-asr-language">Sprache (optional, z.B. de-DE)</label>
+                <input type="text" id="host-asr-language" maxlength="16" placeholder="Auto">
+              </div>
+              <div class="form-group">
+                <label for="host-asr-max-bytes">Max Audio Bytes</label>
+                <input type="number" id="host-asr-max-bytes" min="1" value="8388608">
+              </div>
+              <div class="form-group">
+                <label for="host-asr-min-transcript">Min. Transcript-Zeichen</label>
+                <input type="number" id="host-asr-min-transcript" min="1" value="3">
+              </div>
+              <div class="form-group">
+                <label for="host-asr-silence-timeout">Silence Timeout (ms)</label>
+                <input type="number" id="host-asr-silence-timeout" min="250" max="5000" value="900">
+              </div>
+              <div class="form-group">
+                <label for="host-asr-max-segment">Max Segment (ms)</label>
+                <input type="number" id="host-asr-max-segment" min="1000" max="30000" value="12000">
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="grid" style="margin-top: 15px;">
+          <div>
+            <p>ASR: <strong id="host-asr-enabled-status">Unknown</strong></p>
+            <p>TTS/Fish bereit: <strong id="host-asr-ready-status">Unknown</strong></p>
+            <p>Recorder: <strong id="host-asr-recorder-status">Idle</strong></p>
+          </div>
+          <div>
+            <p>Requests: <strong id="host-asr-requests">0</strong> · Transkribiert: <strong id="host-asr-transcribed">0</strong> · Delegiert: <strong id="host-asr-delegated">0</strong></p>
+            <p>Letzte Latenz: <strong id="host-asr-latency">-</strong></p>
+            <div class="inline-row">
+              <span>Level</span>
+              <div class="asr-meter"><div class="asr-meter-fill" id="host-asr-meter"></div></div>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top: 15px;">
+          <p>Letztes Transcript: <strong id="host-asr-last-transcript">-</strong></p>
+          <p>Letzter Fehler: <strong id="host-asr-last-error" class="asr-muted">-</strong></p>
+        </div>
+        <div class="asr-warning" style="margin-top: 15px;">
+          <p>Host Preflight: <strong id="host-preflight-status">Unknown</strong></p>
+          <ul id="host-preflight-checks" style="margin-left: 20px; margin-top: 8px;"></ul>
         </div>
       </div>
 
@@ -427,26 +550,11 @@
     <!-- Settings Tab -->
     <div id="tab-settings" class="tab-content">
       <div class="card">
-        <h3>🔧 Animaze Verbindung</h3>
-        <div class="grid">
-          <div class="form-group">
-            <label for="animaze-host">Host</label>
-            <input type="text" id="animaze-host" value="127.0.0.1">
-          </div>
-          <div class="form-group">
-            <label for="animaze-port">Port</label>
-            <input type="number" id="animaze-port" value="9000">
-          </div>
-        </div>
+        <h3>Sprachausgabe</h3>
+        <p style="color: #aaa; margin-bottom: 15px;">AnimazingPal + Fish.audio. Stimme, Persönlichkeit, Viewer-Profile, Audio-Routing und Avatar-Lipsync werden zentral in AnimazingPal konfiguriert.</p>
         <div class="form-group">
-          <label>
-            <input type="checkbox" id="animaze-enabled"> Animaze aktiviert
-          </label>
-        </div>
-        <div class="form-group">
-          <label>
-            <input type="checkbox" id="animaze-autoconnect"> Auto-Connect beim Start
-          </label>
+          <label for="output-username">Name der Assistenz</label>
+          <input type="text" id="output-username" value="Sidekick" maxlength="64">
         </div>
       </div>
 
@@ -660,6 +768,33 @@
     // State
     let config = {};
     let status = {};
+    let asrStatus = {};
+    let hostAsrStream = null;
+    let hostAsrAudioContext = null;
+    let hostAsrAnalyser = null;
+    let hostAsrRecorder = null;
+    let hostAsrActiveSegment = null;
+    let hostAsrSegmentId = 0;
+    let hostAsrVadFrame = null;
+    let hostAsrManualMode = false;
+    let hostAsrUploading = false;
+
+    const hostAsrStorageKey = 'sidekickHostAsrSettings';
+    const hostAsrUnsafePattern = /\b(cable|vb-audio|loopback|stereo mix|what u hear|output|speaker|speakers|monitor|desktop audio)\b/i;
+    const hostAsrMimePreferences = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/ogg;codecs=opus',
+      'audio/mp4'
+    ];
+    const hostAsrDefaults = {
+      enabled: false,
+      deviceId: '',
+      unsafeOverride: false,
+      silenceTimeoutMs: 900,
+      maxSegmentMs: 12000
+    };
+    let hostAsrSettings = loadHostAsrSettings();
     
     // Tab switching
     document.querySelectorAll('.tab').forEach(tab => {
@@ -698,6 +833,541 @@
         console.error('Failed to fetch config:', err);
       }
     }
+
+    function loadHostAsrSettings() {
+      try {
+        return {
+          ...hostAsrDefaults,
+          ...JSON.parse(localStorage.getItem(hostAsrStorageKey) || '{}')
+        };
+      } catch (err) {
+        return { ...hostAsrDefaults };
+      }
+    }
+
+    function saveHostAsrSettings() {
+      hostAsrSettings = {
+        ...hostAsrSettings,
+        enabled: document.getElementById('host-asr-enabled').checked,
+        deviceId: document.getElementById('host-asr-device').value,
+        unsafeOverride: document.getElementById('host-asr-unsafe-override').checked,
+        silenceTimeoutMs: readNumberInput('host-asr-silence-timeout', 900),
+        maxSegmentMs: readNumberInput('host-asr-max-segment', 12000)
+      };
+      localStorage.setItem(hostAsrStorageKey, JSON.stringify(hostAsrSettings));
+    }
+
+    function readNumberInput(id, fallback) {
+      const value = Number(document.getElementById(id).value);
+      return Number.isFinite(value) && value > 0 ? Math.round(value) : fallback;
+    }
+
+    function isUnsafeAudioInputDevice(device) {
+      const label = String(device?.label || '');
+      return hostAsrUnsafePattern.test(label);
+    }
+
+    function getSelectedAsrDeviceOption() {
+      const select = document.getElementById('host-asr-device');
+      return select.options[select.selectedIndex] || null;
+    }
+
+    function selectedAsrDeviceIsBlocked() {
+      const option = getSelectedAsrDeviceOption();
+      return option?.dataset?.unsafe === 'true'
+        && !document.getElementById('host-asr-unsafe-override').checked;
+    }
+
+    function buildHostPreflightQuery() {
+      const option = getSelectedAsrDeviceOption();
+      const params = new URLSearchParams();
+      if (option) {
+        params.set('micDeviceId', document.getElementById('host-asr-device').value || '');
+        params.set('micLabel', option.textContent || '');
+        params.set('micBlocked', option?.dataset?.unsafe === 'true' ? 'true' : 'false');
+        params.set('micUnsafeOverride', document.getElementById('host-asr-unsafe-override').checked ? 'true' : 'false');
+      }
+      return params.toString();
+    }
+
+    function appendPreflightCheckItem(list, check) {
+      const item = document.createElement('li');
+      item.className = check.status === 'error' ? 'asr-error' : 'asr-warning';
+      const label = document.createElement('strong');
+      label.textContent = `${check.label || check.id}:`;
+      item.appendChild(label);
+      item.appendChild(document.createTextNode(` ${check.detail || ''}`));
+      if (check.action) {
+        item.appendChild(document.createTextNode(` — ${check.action}`));
+      }
+      list.appendChild(item);
+    }
+
+    function updateAsrDeviceWarning() {
+      const warning = document.getElementById('host-asr-device-warning');
+      const option = getSelectedAsrDeviceOption();
+      if (option?.dataset?.unsafe === 'true') {
+        warning.style.display = 'block';
+        warning.textContent = 'Warnung: Dieses Gerät klingt nach CABLE/VB-Audio/Loopback/Stereo Mix/Output/Speaker/Monitor. Für Host-ASR bitte ein echtes Mikrofon wählen oder die Risiko-Bestätigung aktivieren.';
+      } else {
+        warning.style.display = 'none';
+        warning.textContent = '';
+      }
+    }
+
+    function setAsrRecorderStatus(text, className = '') {
+      const el = document.getElementById('host-asr-recorder-status');
+      el.textContent = text;
+      el.className = className;
+    }
+
+    function setAsrError(message) {
+      const el = document.getElementById('host-asr-last-error');
+      el.textContent = message || '-';
+      el.className = message ? 'asr-error' : 'asr-muted';
+    }
+
+    function setAsrTranscript(text) {
+      document.getElementById('host-asr-last-transcript').textContent = text || '-';
+    }
+
+    function getSupportedAsrMimeType() {
+      if (typeof MediaRecorder === 'undefined') return '';
+      return hostAsrMimePreferences.find(type => MediaRecorder.isTypeSupported(type)) || '';
+    }
+
+    function getAsrAudioExtension(mimeType) {
+      if (mimeType.includes('ogg')) return 'ogg';
+      if (mimeType.includes('mp4')) return 'mp4';
+      return 'webm';
+    }
+
+    async function refreshAsrDevices() {
+      const select = document.getElementById('host-asr-device');
+      if (!navigator.mediaDevices?.enumerateDevices) {
+        select.innerHTML = '<option value="">MediaDevices nicht verfügbar</option>';
+        setAsrError('Browser unterstützt enumerateDevices nicht oder die Seite ist nicht sicher geladen.');
+        return;
+      }
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const audioInputs = devices.filter(device => device.kind === 'audioinput');
+      const selected = hostAsrSettings.deviceId || select.value;
+      select.innerHTML = '';
+
+      if (audioInputs.length === 0) {
+        select.innerHTML = '<option value="">Keine Mikrofone gefunden</option>';
+        updateAsrDeviceWarning();
+        return;
+      }
+
+      audioInputs.forEach((device, index) => {
+        const option = document.createElement('option');
+        option.value = device.deviceId;
+        option.textContent = device.label || `Mikrofon ${index + 1} (Berechtigung nötig für Namen)`;
+        option.dataset.unsafe = isUnsafeAudioInputDevice(device) ? 'true' : 'false';
+        select.appendChild(option);
+      });
+
+      if (selected && Array.from(select.options).some(option => option.value === selected)) {
+        select.value = selected;
+      }
+      saveHostAsrSettings();
+      updateAsrDeviceWarning();
+    }
+
+    async function requestAsrPermission() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setAsrError('Browser unterstützt getUserMedia nicht oder Mikrofonzugriff ist blockiert.');
+        return null;
+      }
+      if (selectedAsrDeviceIsBlocked()) {
+        setAsrError('Unsicheres Eingabegerät blockiert. Bitte echtes Mikrofon wählen oder Risiko-Bestätigung aktivieren.');
+        return null;
+      }
+
+      try {
+        const stream = await openHostAsrStream();
+        setAsrError('');
+        setAsrRecorderStatus('Mikrofon bereit', 'asr-ok');
+        await refreshAsrDevices();
+        if (selectedAsrDeviceIsBlocked()) {
+          stopHostAsrStream({ cancelRecorder: true });
+          setAsrError('Unsicheres Eingabegerät nach Berechtigung erkannt und blockiert. Bitte echtes Mikrofon wählen oder Risiko-Bestätigung aktivieren.');
+          setAsrRecorderStatus('Unsafe device blocked', 'asr-error');
+          return null;
+        }
+        return stream;
+      } catch (err) {
+        setAsrError(`Mikrofonzugriff fehlgeschlagen: ${err.message}`);
+        setAsrRecorderStatus('Permission fehlt', 'asr-error');
+        return null;
+      }
+    }
+
+    async function openHostAsrStream() {
+      stopHostAsrStream({ cancelRecorder: true });
+      const deviceId = document.getElementById('host-asr-device').value;
+      const audio = deviceId ? { deviceId: { exact: deviceId } } : true;
+      hostAsrStream = await navigator.mediaDevices.getUserMedia({ audio });
+      hostAsrAudioContext = new (window.AudioContext || window.webkitAudioContext)();
+      const source = hostAsrAudioContext.createMediaStreamSource(hostAsrStream);
+      hostAsrAnalyser = hostAsrAudioContext.createAnalyser();
+      hostAsrAnalyser.fftSize = 1024;
+      source.connect(hostAsrAnalyser);
+      return hostAsrStream;
+    }
+
+    function stopHostAsrStream({ cancelRecorder = true } = {}) {
+      if (hostAsrVadFrame) {
+        cancelAnimationFrame(hostAsrVadFrame);
+        hostAsrVadFrame = null;
+      }
+      if (hostAsrRecorder && hostAsrRecorder.state !== 'inactive') {
+        if (cancelRecorder) {
+          cancelAsrSegment('stream-cleanup');
+        } else {
+          stopAsrSegment({ shouldUpload: true });
+        }
+      }
+      if (cancelRecorder) {
+        hostAsrRecorder = null;
+        hostAsrActiveSegment = null;
+        hostAsrManualMode = false;
+      }
+      if (hostAsrStream) {
+        hostAsrStream.getTracks().forEach(track => track.stop());
+        hostAsrStream = null;
+      }
+      if (hostAsrAudioContext) {
+        hostAsrAudioContext.close().catch(() => {});
+        hostAsrAudioContext = null;
+      }
+      hostAsrAnalyser = null;
+      document.getElementById('host-asr-meter').style.width = '0%';
+    }
+
+    async function startAsrListening() {
+      saveHostAsrSettings();
+      await fetchHostPreflight();
+      if (asrStatus.hostPreflight && asrStatus.hostPreflight.ready === false) {
+        document.getElementById('host-asr-enabled').checked = false;
+        saveHostAsrSettings();
+        setAsrRecorderStatus('Blocked by preflight', 'asr-error');
+        setAsrError('Host Preflight blockiert ASR Listening. Bitte die angezeigten Schritte beheben.');
+        return;
+      }
+      const stream = await requestAsrPermission();
+      if (!stream) {
+        document.getElementById('host-asr-enabled').checked = false;
+        saveHostAsrSettings();
+        return;
+      }
+      setAsrRecorderStatus('Listening', 'asr-ok');
+      runAsrVadLoop();
+    }
+
+    function stopAsrListening() {
+      saveHostAsrSettings();
+      stopHostAsrStream({ cancelRecorder: true });
+      setAsrRecorderStatus('Idle', 'asr-muted');
+    }
+
+    function handleUnsafeOverrideChange() {
+      saveHostAsrSettings();
+      updateAsrDeviceWarning();
+      if (selectedAsrDeviceIsBlocked() && document.getElementById('host-asr-enabled').checked) {
+        cancelAsrSegment('unsafe-override-revoked');
+        stopHostAsrStream({ cancelRecorder: true });
+        document.getElementById('host-asr-enabled').checked = false;
+        saveHostAsrSettings();
+        setAsrRecorderStatus('Stopped: unsafe input', 'asr-error');
+        setAsrError('ASR wurde gestoppt, weil das ausgewählte Eingabegerät ohne Risiko-Bestätigung als unsicher erkannt wurde.');
+      }
+    }
+
+    function runAsrVadLoop() {
+      if (!hostAsrAnalyser || !document.getElementById('host-asr-enabled').checked) return;
+
+      const data = new Uint8Array(hostAsrAnalyser.fftSize);
+      const tick = () => {
+        if (!hostAsrAnalyser || !document.getElementById('host-asr-enabled').checked) return;
+        hostAsrAnalyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const centered = (data[i] - 128) / 128;
+          sum += centered * centered;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        document.getElementById('host-asr-meter').style.width = `${Math.min(100, Math.round(rms * 500))}%`;
+
+        const now = Date.now();
+        const silenceTimeoutMs = readNumberInput('host-asr-silence-timeout', 900);
+        const maxSegmentMs = readNumberInput('host-asr-max-segment', 12000);
+        const hasVoice = rms > 0.018;
+        if (hasVoice) {
+          if (hostAsrActiveSegment) {
+            hostAsrActiveSegment.lastVoiceAt = now;
+            hostAsrActiveSegment.hadVoice = true;
+          }
+          if (!hostAsrRecorder || hostAsrRecorder.state === 'inactive') {
+            startAsrSegment(false);
+          }
+        }
+
+        const segment = hostAsrActiveSegment;
+        if (segment?.recorder?.state === 'recording' && !segment.manualMode) {
+          const silentTooLong = segment.hadVoice && now - segment.lastVoiceAt > silenceTimeoutMs;
+          const segmentTooLong = now - segment.startedAt > maxSegmentMs;
+          if (silentTooLong || segmentTooLong) {
+            stopAsrSegment({ shouldUpload: true });
+          }
+        }
+
+        hostAsrVadFrame = requestAnimationFrame(tick);
+      };
+
+      hostAsrVadFrame = requestAnimationFrame(tick);
+    }
+
+    function startAsrSegment(manualMode) {
+      if (!hostAsrStream || hostAsrUploading) return;
+      if (hostAsrRecorder && hostAsrRecorder.state !== 'inactive') return;
+      if (typeof MediaRecorder === 'undefined') {
+        setAsrError('MediaRecorder wird von diesem Browser nicht unterstützt.');
+        return;
+      }
+      const mimeType = getSupportedAsrMimeType();
+      if (!mimeType) {
+        setAsrError('Kein unterstütztes Aufnahmeformat gefunden (webm/ogg/mp4).');
+        return;
+      }
+
+      const now = Date.now();
+      const segment = {
+        id: hostAsrSegmentId += 1,
+        recorder: new MediaRecorder(hostAsrStream, { mimeType }),
+        chunks: [],
+        mimeType,
+        manualMode,
+        startedAt: now,
+        lastVoiceAt: now,
+        hadVoice: manualMode,
+        shouldUpload: true
+      };
+      hostAsrActiveSegment = segment;
+      hostAsrRecorder = segment.recorder;
+      hostAsrManualMode = manualMode;
+
+      segment.recorder.addEventListener('dataavailable', (event) => {
+        if (segment.recorder !== hostAsrRecorder || hostAsrActiveSegment !== segment) return;
+        if (event.data && event.data.size > 0) {
+          segment.chunks.push(event.data);
+        }
+      });
+      segment.recorder.addEventListener('stop', () => {
+        if (segment.recorder !== hostAsrRecorder || hostAsrActiveSegment !== segment) return;
+        const durationMs = Date.now() - segment.startedAt;
+        const blob = new Blob(segment.chunks, { type: segment.mimeType });
+        clearAsrSegment(segment);
+        if (!segment.shouldUpload) {
+          setAsrRecorderStatus(document.getElementById('host-asr-enabled').checked ? 'Listening' : 'Idle', document.getElementById('host-asr-enabled').checked ? 'asr-ok' : 'asr-muted');
+          return;
+        }
+        if (!segment.manualMode && (durationMs < 450 || blob.size < 1024 || !segment.hadVoice)) {
+          setAsrRecorderStatus('Listening', 'asr-ok');
+          return;
+        }
+        uploadAsrBlob(blob, segment.manualMode).catch(err => {
+          setAsrError(`ASR Upload fehlgeschlagen: ${err.message}`);
+          setAsrRecorderStatus(document.getElementById('host-asr-enabled').checked ? 'Listening' : 'Idle');
+        });
+      });
+      segment.recorder.start();
+      setAsrRecorderStatus(manualMode ? 'Test recording...' : 'Recording speech...', 'asr-ok');
+    }
+
+    function clearAsrSegment(segment) {
+      if (hostAsrActiveSegment === segment) {
+        hostAsrActiveSegment = null;
+      }
+      if (segment.recorder === hostAsrRecorder) {
+        hostAsrRecorder = null;
+      }
+      if (segment.manualMode === hostAsrManualMode) {
+        hostAsrManualMode = false;
+      }
+    }
+
+    function stopAsrSegment({ shouldUpload = true } = {}) {
+      const segment = hostAsrActiveSegment;
+      if (!segment) return;
+      segment.shouldUpload = shouldUpload;
+      if (segment.recorder.state === 'recording') {
+        segment.recorder.stop();
+      } else {
+        clearAsrSegment(segment);
+      }
+    }
+
+    function cancelAsrSegment(reason = 'cancelled') {
+      const segment = hostAsrActiveSegment;
+      if (!segment) return;
+      segment.cancelReason = reason;
+      stopAsrSegment({ shouldUpload: false });
+    }
+
+    async function toggleAsrTestRecording() {
+      if (hostAsrRecorder?.state === 'recording' && hostAsrManualMode) {
+        stopAsrSegment({ shouldUpload: true });
+        document.getElementById('btn-asr-test').textContent = 'Test-Aufnahme starten';
+        return;
+      }
+      if (hostAsrRecorder?.state === 'recording') {
+        setAsrError('Automatische ASR-Aufnahme läuft gerade. Bitte kurz warten, bis das Sprachsegment fertig ist.');
+        return;
+      }
+
+      const stream = hostAsrStream || await requestAsrPermission();
+      if (!stream) return;
+      document.getElementById('btn-asr-test').textContent = 'Test-Aufnahme stoppen';
+      startAsrSegment(true);
+    }
+
+    async function uploadAsrBlob(blob, transcribeOnly) {
+      if (!blob || blob.size < 1) {
+        setAsrError('Aufnahme war leer und wurde nicht hochgeladen.');
+        return;
+      }
+      hostAsrUploading = true;
+      setAsrRecorderStatus('Uploading ASR...', 'asr-ok');
+      const formData = new FormData();
+      const extension = getAsrAudioExtension(blob.type || 'audio/webm');
+      formData.append('audio', blob, `host-mic.${extension}`);
+      if (transcribeOnly) {
+        formData.append('transcribeOnly', 'true');
+      }
+
+      try {
+        const res = await fetch('/api/sidekick/asr/transcribe', {
+          method: 'POST',
+          body: formData
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.success === false) {
+          const code = data.error?.code || `HTTP_${res.status}`;
+          const message = data.error?.message || res.statusText || 'ASR request failed';
+          throw new Error(`${code}: ${message}`);
+        }
+        asrStatus = data.diagnostics || asrStatus;
+        updateAsrStatusUI();
+        setAsrTranscript(data.transcript?.text || '');
+        setAsrError('');
+      } finally {
+        hostAsrUploading = false;
+        document.getElementById('btn-asr-test').textContent = 'Test-Aufnahme starten';
+        setAsrRecorderStatus(document.getElementById('host-asr-enabled').checked ? 'Listening' : 'Idle', document.getElementById('host-asr-enabled').checked ? 'asr-ok' : 'asr-muted');
+      }
+    }
+
+    async function fetchAsrStatus() {
+      try {
+        const query = buildHostPreflightQuery();
+        const res = await fetch(`/api/sidekick/asr/status${query ? `?${query}` : ''}`);
+        const data = await res.json();
+        if (data.success) {
+          asrStatus = data.status || {};
+          updateAsrStatusUI();
+        }
+      } catch (err) {
+        setAsrError(`ASR Status konnte nicht geladen werden: ${err.message}`);
+      }
+    }
+
+    async function fetchHostPreflight() {
+      try {
+        const query = buildHostPreflightQuery();
+        const res = await fetch(`/api/sidekick/preflight${query ? `?${query}` : ''}`);
+        const data = await res.json();
+        if (data.success) {
+          asrStatus.hostPreflight = data.preflight || null;
+          updateHostPreflightUI();
+        }
+      } catch (err) {
+        asrStatus.hostPreflight = {
+          ready: false,
+          checks: [{ id: 'preflight.route', status: 'error', label: 'Preflight', detail: err.message }]
+        };
+        updateHostPreflightUI();
+      }
+    }
+
+    function updateAsrStatusUI() {
+      document.getElementById('host-asr-enabled-status').textContent = asrStatus.enabled ? 'Enabled' : 'Disabled';
+      document.getElementById('host-asr-enabled-status').className = asrStatus.enabled ? 'asr-ok' : 'asr-error';
+      document.getElementById('host-asr-ready-status').textContent = asrStatus.ready
+        ? 'Ready'
+        : `Not ready (TTS: ${asrStatus.ttsAvailable ? 'ok' : 'missing'}, Fish: ${asrStatus.fishConfigured ? 'ok' : 'not configured'})`;
+      document.getElementById('host-asr-ready-status').className = asrStatus.ready ? 'asr-ok' : 'asr-warning';
+      document.getElementById('host-asr-requests').textContent = asrStatus.counters?.requests || 0;
+      document.getElementById('host-asr-transcribed').textContent = asrStatus.counters?.transcribed || 0;
+      document.getElementById('host-asr-delegated').textContent = asrStatus.counters?.delegated || 0;
+      document.getElementById('host-asr-latency').textContent = asrStatus.lastLatencyMs ? `${asrStatus.lastLatencyMs} ms` : '-';
+      if (asrStatus.lastError) {
+        setAsrError(`${asrStatus.lastError.code}: ${asrStatus.lastError.message}`);
+      }
+      if (Number.isFinite(asrStatus.maxAudioBytes)) {
+        document.getElementById('host-asr-max-bytes').value = asrStatus.maxAudioBytes;
+      }
+      if (asrStatus.language) {
+        document.getElementById('host-asr-language').value = asrStatus.language;
+      }
+      if (Number.isFinite(asrStatus.minTranscriptChars)) {
+        document.getElementById('host-asr-min-transcript').value = asrStatus.minTranscriptChars;
+      }
+      updateHostPreflightUI();
+    }
+
+    function updateHostPreflightUI() {
+      const preflight = asrStatus.hostPreflight || {};
+      const checks = Array.isArray(preflight.checks) ? [...preflight.checks] : [];
+      const listeningEnabled = document.getElementById('host-asr-enabled').checked;
+      const unsafeBlocked = selectedAsrDeviceIsBlocked();
+      const unsafeOverride = document.getElementById('host-asr-unsafe-override').checked;
+      if (listeningEnabled && unsafeBlocked && !unsafeOverride) {
+        checks.push({
+          id: 'ui.microphone.device',
+          status: 'error',
+          label: 'Mikrofon',
+          detail: 'Das gewählte Eingabegerät sieht nach Loopback/Monitor aus und ist blockiert.',
+          action: 'Echtes Mikrofon wählen oder Risiko-Bestätigung aktivieren.'
+        });
+      } else if (listeningEnabled && unsafeBlocked && unsafeOverride) {
+        checks.push({
+          id: 'ui.microphone.override',
+          status: 'warn',
+          label: 'Mikrofon',
+          detail: 'Unsichere Mikrofon-Override ist aktiv.',
+          action: 'Wenn möglich echtes Mikrofon verwenden.'
+        });
+      }
+
+      const hasError = checks.some(check => check.status === 'error');
+      const statusEl = document.getElementById('host-preflight-status');
+      statusEl.textContent = hasError ? 'Blocked' : (preflight.ready ? 'Ready' : 'Warnings');
+      statusEl.className = hasError ? 'asr-error' : (preflight.ready ? 'asr-ok' : 'asr-warning');
+      const list = document.getElementById('host-preflight-checks');
+      const visibleChecks = checks.filter(check => check.status !== 'ok').slice(0, 8);
+      list.replaceChildren();
+      if (visibleChecks.length) {
+        visibleChecks.forEach(check => appendPreflightCheckItem(list, check));
+      } else {
+        const item = document.createElement('li');
+        item.className = 'asr-ok';
+        item.textContent = 'Alle Host-Abhängigkeiten sind bereit.';
+        list.appendChild(item);
+      }
+    }
     
     // Update status UI
     function updateStatusUI() {
@@ -711,7 +1381,7 @@
         badge.textContent = 'Active';
       }
       
-      // Animaze connection
+      // AnimazingPal connection
       const animazeIndicator = document.getElementById('animaze-status-indicator');
       const animazeText = document.getElementById('animaze-status-text');
       if (status.animaze?.isConnected) {
@@ -766,10 +1436,7 @@
     
     // Update config UI
     function updateConfigUI() {
-      document.getElementById('animaze-host').value = config.animaze?.host || '127.0.0.1';
-      document.getElementById('animaze-port').value = config.animaze?.port || 9000;
-      document.getElementById('animaze-enabled').checked = config.animaze?.enabled || false;
-      document.getElementById('animaze-autoconnect').checked = config.animaze?.autoConnect || false;
+      document.getElementById('output-username').value = config.output?.username || 'Sidekick';
       
       document.getElementById('comment-enabled').checked = config.comment?.enabled !== false;
       document.getElementById('reply-threshold').value = config.comment?.replyThreshold || 0.6;
@@ -787,16 +1454,28 @@
       document.getElementById('batch-max-items').value = config.outbox?.maxItems || 8;
       document.getElementById('batch-max-chars').value = config.outbox?.maxChars || 320;
       document.getElementById('batch-separator').value = config.outbox?.separator || ' • ';
+
+      document.getElementById('host-asr-language').value = config.asr?.language || '';
+      document.getElementById('host-asr-max-bytes').value = config.asr?.maxAudioBytes || 8388608;
+      document.getElementById('host-asr-min-transcript').value = config.asr?.minTranscriptChars || config.conversation?.minHostSpeechChars || 3;
+      document.getElementById('host-asr-enabled').checked = !!hostAsrSettings.enabled;
+      document.getElementById('host-asr-unsafe-override').checked = !!hostAsrSettings.unsafeOverride;
+      document.getElementById('host-asr-silence-timeout').value = hostAsrSettings.silenceTimeoutMs || 900;
+      document.getElementById('host-asr-max-segment').value = hostAsrSettings.maxSegmentMs || 12000;
     }
     
     // Save config
     async function saveConfig() {
       const newConfig = {
-        animaze: {
-          host: document.getElementById('animaze-host').value,
-          port: parseInt(document.getElementById('animaze-port').value),
-          enabled: document.getElementById('animaze-enabled').checked,
-          autoConnect: document.getElementById('animaze-autoconnect').checked
+        output: {
+          eventType: 'sidekick',
+          username: document.getElementById('output-username').value.trim() || 'Sidekick'
+        },
+        asr: {
+          enabled: config.asr?.enabled !== false,
+          language: document.getElementById('host-asr-language').value.trim() || null,
+          maxAudioBytes: parseInt(document.getElementById('host-asr-max-bytes').value),
+          minTranscriptChars: parseInt(document.getElementById('host-asr-min-transcript').value)
         },
         comment: {
           enabled: document.getElementById('comment-enabled').checked,
@@ -1015,6 +1694,32 @@
       });
       document.getElementById('test-message').value = '';
     });
+
+    document.getElementById('btn-asr-permission').addEventListener('click', requestAsrPermission);
+    document.getElementById('btn-asr-refresh').addEventListener('click', async () => {
+      await refreshAsrDevices();
+      await fetchAsrStatus();
+    });
+    document.getElementById('btn-asr-test').addEventListener('click', toggleAsrTestRecording);
+    document.getElementById('host-asr-device').addEventListener('change', () => {
+      saveHostAsrSettings();
+      updateAsrDeviceWarning();
+      if (document.getElementById('host-asr-enabled').checked) {
+        startAsrListening();
+      }
+    });
+    document.getElementById('host-asr-unsafe-override').addEventListener('change', handleUnsafeOverrideChange);
+    document.getElementById('host-asr-enabled').addEventListener('change', (event) => {
+      saveHostAsrSettings();
+      if (event.target.checked) {
+        startAsrListening();
+      } else {
+        stopAsrListening();
+      }
+    });
+    ['host-asr-silence-timeout', 'host-asr-max-segment'].forEach(id => {
+      document.getElementById(id).addEventListener('change', saveHostAsrSettings);
+    });
     
     document.getElementById('btn-save-settings').addEventListener('click', saveConfig);
     
@@ -1041,8 +1746,19 @@
     });
     
     // Initial load
+    document.getElementById('host-asr-enabled').checked = !!hostAsrSettings.enabled;
+    document.getElementById('host-asr-unsafe-override').checked = !!hostAsrSettings.unsafeOverride;
+    document.getElementById('host-asr-silence-timeout').value = hostAsrSettings.silenceTimeoutMs || 900;
+    document.getElementById('host-asr-max-segment').value = hostAsrSettings.maxSegmentMs || 12000;
+    refreshAsrDevices().then(() => {
+      if (hostAsrSettings.enabled) {
+        startAsrListening();
+      }
+    }).catch(err => setAsrError(`Geräteliste konnte nicht geladen werden: ${err.message}`));
     fetchStatus();
     fetchConfig();
+    fetchAsrStatus();
+    fetchHostPreflight();
     fetchMemoryStats();
     fetchTopUsers();
     fetchEvents();
@@ -1050,6 +1766,8 @@
     
     // Periodic updates
     setInterval(fetchStatus, 2000);
+    setInterval(fetchAsrStatus, 5000);
+    setInterval(fetchHostPreflight, 5000);
     setInterval(() => {
       fetchMemoryStats();
       fetchTopUsers();

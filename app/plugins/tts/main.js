@@ -6,6 +6,7 @@ const SpeechifyEngine = require('./engines/speechify-engine');
 const ElevenLabsEngine = require('./engines/elevenlabs-engine');
 const OpenAIEngine = require('./engines/openai-engine');
 const FishSpeechEngine = require('./engines/fishspeech-engine');
+const FishAsrClient = require('./engines/fish-asr-client');
 const SiliconFlowEngine = require('./engines/siliconflow-engine');
 const LanguageDetector = require('./utils/language-detector');
 const ProfanityFilter = require('./utils/profanity-filter');
@@ -13,6 +14,7 @@ const PermissionManager = require('./utils/permission-manager');
 const QueueManager = require('./utils/queue-manager');
 const EngineCircuitBreaker = require('./utils/engine-circuit-breaker');
 const { resolvePlaybackDuration } = require('./utils/audio-duration');
+const { resolveTtsRequestOverrides } = require('./utils/request-overrides');
 const EventTTSHandler = require('./event-tts-handler');
 
 /**
@@ -493,6 +495,93 @@ class TTSPlugin {
         
         // Remove emojis and clean up extra whitespace
         return text.replace(TTSPlugin.EMOJI_PATTERN, '').replace(/\s+/g, ' ').trim();
+    }
+
+    /**
+     * Transcribe host microphone audio through Fish.audio ASR for internal plugin consumers.
+     * This intentionally does not register a public route or expose the API key in status/config responses.
+     */
+    async transcribeFishAudio(audioBuffer, options = {}) {
+        if (!this.config.fishaudioApiKey) {
+            throw new Error('Fish.audio ASR API key is not configured');
+        }
+
+        const configuredMax = Number(this.config.fishAudioAsrMaxBytes);
+        const client = new FishAsrClient(this.config.fishaudioApiKey, this.logger, {
+            maxAudioBytes: Number.isFinite(configuredMax) && configuredMax > 0 ? configuredMax : undefined,
+            timeout: options.timeout
+        });
+
+        const result = await client.transcribe(audioBuffer, options);
+
+        if (this.api?.log) {
+            this.api.log(`Fish.audio ASR transcription completed (${result.text.length} chars)`, 'info');
+        } else {
+            this.logger.info(`Fish.audio ASR transcription completed (${result.text.length} chars)`);
+        }
+
+        return result;
+    }
+
+    /**
+     * Build the assignable Fish.audio voice pool from built-in and configured custom voices.
+     */
+    _getFishAudioVoicePool() {
+        const builtInVoices = FishSpeechEngine.getVoices();
+        const customVoices = this.config.customFishVoices || {};
+
+        return Object.keys({ ...builtInVoices, ...customVoices })
+            .filter((voiceId) => typeof voiceId === 'string' && voiceId.trim().length > 0);
+    }
+
+    /**
+     * Assign a random Fish.audio voice to eligible team-level users without an existing voice.
+     */
+    _maybeAssignTeamLevelFishVoice({ userId, username, teamLevel, userSettings, source, isSystemSource }) {
+        if (
+            isSystemSource ||
+            source !== 'chat' ||
+            !userId ||
+            teamLevel < 3 ||
+            userSettings?.assigned_voice_id ||
+            userSettings?.assigned_engine ||
+            userSettings?.is_blacklisted
+        ) {
+            return null;
+        }
+
+        if (!this.engines.fishaudio) {
+            this._logDebug('SPEAK_STEP4', 'Skipping automatic Fish.audio voice assignment because engine is unavailable', {
+                userId,
+                username,
+                teamLevel
+            });
+            return null;
+        }
+
+        const fishVoiceIds = this._getFishAudioVoicePool();
+        if (fishVoiceIds.length === 0) {
+            this.logger.warn(`TTS: Cannot auto-assign Fish.audio voice for ${username}; voice pool is empty`);
+            return null;
+        }
+
+        const randomIndex = Math.floor(Math.random() * fishVoiceIds.length);
+        const voiceId = fishVoiceIds[randomIndex];
+        const assigned = this.permissionManager.assignVoice(userId, username || userId, voiceId, 'fishaudio');
+
+        if (!assigned) {
+            return null;
+        }
+
+        this.logger.info(`TTS: Auto-assigned Fish.audio voice ${voiceId} to team level ${teamLevel} user ${username || userId}`);
+        this._logDebug('SPEAK_STEP4', 'Auto-assigned Fish.audio voice for team level user', {
+            userId,
+            username,
+            teamLevel,
+            voiceId
+        });
+
+        return voiceId;
     }
 
     /**
@@ -1024,6 +1113,11 @@ class TTSPlugin {
         // SiliconFlow API key (centralized for Fish Speech TTS + StreamAlchemy image generation)
         // Try centralized key first, then legacy keys for backwards compatibility
         config.siliconflowApiKey = getValidApiKey('siliconflow_api_key', 'tts_fishspeech_api_key', 'streamalchemy_siliconflow_api_key') || config.siliconflowApiKey;
+
+        const savedTikTokSessionId = getValidApiKey('tiktok_session_id');
+        if (savedTikTokSessionId) {
+            config.tiktokSessionId = 'configured';
+        }
         
         // If no saved config exists, save defaults
         if (!saved) {
@@ -1247,7 +1341,24 @@ class TTSPlugin {
                     this.logger.info(`TTS Config Update: this.config.customFishVoices AFTER = ${JSON.stringify(this.config.customFishVoices)}`);
                 }
 
-                // TikTok SessionID support removed (engine no longer used)
+                if (updates.tiktokSessionId && updates.tiktokSessionId !== '***HIDDEN***') {
+                    const tiktokSessionId = String(updates.tiktokSessionId).trim();
+                    if (tiktokSessionId) {
+                        this.config.tiktokSessionId = 'configured';
+                        db.setSetting('tiktok_session_id', tiktokSessionId);
+                        db.setSetting('tiktok_session_extracted_at', new Date().toISOString());
+                        db.setSetting('tiktok_session_method', 'manual_import');
+
+                        if (this.engines.tiktok) {
+                            this.engines.tiktok.sessionId = tiktokSessionId;
+                        }
+
+                        this.logger.info('TTS: TikTok SessionID updated via config route');
+                        this._logDebug('CONFIG', 'TikTok SessionID updated via config route', {
+                            source: 'manual_import'
+                        });
+                    }
+                }
 
                 // Update Google API key if provided (and not the placeholder)
                 if (updates.googleApiKey && updates.googleApiKey !== '***HIDDEN***') {
@@ -2467,6 +2578,7 @@ class TTSPlugin {
             isSubscriber = false,
             priority = null
         } = params;
+        const requestOverrides = resolveTtsRequestOverrides(params, this.config);
 
         this._logDebug('SPEAK_START', 'Speak method called', {
             text: text?.substring(0, 50),
@@ -2680,15 +2792,28 @@ class TTSPlugin {
             // Step 4: Determine voice and engine
             this._logDebug('SPEAK_STEP4', 'Getting user settings', { userId });
 
-            const userSettings = this.permissionManager.getUserSettings(userId);
-            
-            // Track if user has an assigned voice to preserve assignment intent during engine fallback
-            const hasUserAssignedVoice = !!(userSettings?.assigned_voice_id && userSettings?.assigned_engine);
+            let userSettings = this.permissionManager.getUserSettings(userId);
             
             // Prioritize user custom voices over source-provided voices
             // EXCEPT for system sources (quiz-show, manual) which should use their configured voice
             const isSystemSource = source === 'quiz-show' || source === 'manual';
-            
+
+            const autoAssignedFishVoice = this._maybeAssignTeamLevelFishVoice({
+                userId,
+                username,
+                teamLevel,
+                userSettings,
+                source,
+                isSystemSource
+            });
+
+            if (autoAssignedFishVoice) {
+                userSettings = this.permissionManager.getUserSettings(userId) || userSettings;
+            }
+
+            // Track if user has an assigned voice to preserve assignment intent during engine fallback
+            const hasUserAssignedVoice = !!(userSettings?.assigned_voice_id && userSettings?.assigned_engine);
+             
             let selectedEngine;
             let selectedVoice;
             
@@ -3018,13 +3143,13 @@ class TTSPlugin {
 
             // Step 5: Generate TTS (no caching)
             // For Fish Audio (not in quality mode), use lazy queuing with streaming
-            const useLazyQueuing = selectedEngine === 'fishaudio' && this.config.performanceMode !== 'quality';
+            const useLazyQueuing = selectedEngine === 'fishaudio' && requestOverrides.streaming;
             
             this._logDebug('SPEAK_STEP5', 'Starting TTS synthesis', {
                 engine: selectedEngine,
                 voice: selectedVoice,
                 textLength: finalText.length,
-                speed: this.config.speed,
+                speed: requestOverrides.speed,
                 useLazyQueuing: useLazyQueuing,
                 performanceMode: this.config.performanceMode
             });
@@ -3072,7 +3197,7 @@ class TTSPlugin {
                 });
                 
                 // Priority: user emotion > default Fish.audio emotion
-                const emotion = userSettings?.voice_emotion || this.config.defaultFishaudioEmotion;
+                const emotion = userSettings?.voice_emotion || requestOverrides.emotion;
                 if (emotion && emotion !== 'neutral') {
                     synthesisOptions.emotion = emotion;
                     this._logDebug('SPEAK_STEP5', 'Emotion set for Fish.audio', { emotion });
@@ -3085,14 +3210,14 @@ class TTSPlugin {
                 synthesisOptions.mp3_bitrate = 128; // Good quality-to-size ratio
                 
                 // Add pitch and volume if configured
-                if (this.config.defaultFishaudioPitch !== undefined && this.config.defaultFishaudioPitch !== 0) {
-                    synthesisOptions.pitch = this.config.defaultFishaudioPitch;
-                    this._logDebug('SPEAK_STEP5', 'Pitch set for Fish.audio', { pitch: this.config.defaultFishaudioPitch });
+                if (requestOverrides.pitch !== 0) {
+                    synthesisOptions.pitch = requestOverrides.pitch;
+                    this._logDebug('SPEAK_STEP5', 'Pitch set for Fish.audio', { pitch: requestOverrides.pitch });
                 }
                 
-                if (this.config.defaultFishaudioVolume !== undefined && this.config.defaultFishaudioVolume !== 1.0) {
-                    synthesisOptions.volume = this.config.defaultFishaudioVolume;
-                    this._logDebug('SPEAK_STEP5', 'Volume set for Fish.audio', { volume: this.config.defaultFishaudioVolume });
+                if (requestOverrides.synthesisVolume !== 1.0) {
+                    synthesisOptions.volume = requestOverrides.synthesisVolume;
+                    this._logDebug('SPEAK_STEP5', 'Volume set for Fish.audio', { volume: requestOverrides.synthesisVolume });
                 }
             }
             
@@ -3107,7 +3232,7 @@ class TTSPlugin {
             } else {
                 // Regular synthesis path for all other cases
                 try {
-                    audioData = await this._synthesizeWithCircuit(selectedEngine, finalText, selectedVoice, this.config.speed, synthesisOptions);
+                    audioData = await this._synthesizeWithCircuit(selectedEngine, finalText, selectedVoice, requestOverrides.speed, synthesisOptions);
                     this._logDebug('SPEAK_STEP5', 'TTS synthesis successful', {
                         engine: selectedEngine,
                         voice: selectedVoice,
@@ -3202,8 +3327,8 @@ class TTSPlugin {
                 textLength: finalText.length,
                 voice: selectedVoice,
                 engine: selectedEngine,
-                volume: this.config.volume * (userSettings?.volume_gain ?? 1.0),
-                speed: this.config.speed,
+                volume: requestOverrides.playbackVolume * (userSettings?.volume_gain ?? 1.0),
+                speed: requestOverrides.speed,
                 source,
                 priority,
                 isStreaming: isStreaming
@@ -3218,8 +3343,9 @@ class TTSPlugin {
                 audioData,
                 isStreaming: isStreaming,
                 ...(isStreaming && { synthesisOptions }), // Include synthesisOptions for streaming items
-                volume: this.config.volume * (userSettings?.volume_gain ?? 1.0),
-                speed: this.config.speed,
+                volume: requestOverrides.playbackVolume * (userSettings?.volume_gain ?? 1.0),
+                speed: requestOverrides.speed,
+                duckOther: requestOverrides.duckOtherAudio,
                 source,
                 teamLevel,
                 isSubscriber,
@@ -3365,7 +3491,7 @@ class TTSPlugin {
                             item.engine,
                             item.text,
                             item.voice,
-                            this.config.speed,
+                            item.speed,
                             item.synthesisOptions || {}
                         );
                         this._logDebug('PLAYBACK', 'On-demand synthesis complete', {
@@ -3419,7 +3545,7 @@ class TTSPlugin {
                                     volume: item.volume,
                                     speed: item.speed,
                                     format: 'mp3',
-                                    duckOther: this.config.duckOtherAudio,
+                                    duckOther: item.duckOther ?? this.config.duckOtherAudio,
                                     duckVolume: this.config.duckVolume
                                 });
 
@@ -3534,7 +3660,7 @@ class TTSPlugin {
                                 volume: item.volume,
                                 speed: item.speed,
                                 format: streamResult.format || 'mp3',
-                                duckOther: this.config.duckOtherAudio,
+                                duckOther: item.duckOther ?? this.config.duckOtherAudio,
                                 duckVolume: this.config.duckVolume
                             });
 
@@ -3628,7 +3754,7 @@ class TTSPlugin {
                                 audioData: audioData,
                                 volume: item.volume,
                                 speed: item.speed,
-                                duckOther: this.config.duckOtherAudio,
+                                duckOther: item.duckOther ?? this.config.duckOtherAudio,
                                 duckVolume: this.config.duckVolume
                             });
 
@@ -3670,7 +3796,7 @@ class TTSPlugin {
                     audioData: item.audioData,
                     volume: item.volume,
                     speed: item.speed,
-                    duckOther: this.config.duckOtherAudio,
+                    duckOther: item.duckOther ?? this.config.duckOtherAudio,
                     duckVolume: this.config.duckVolume
                 });
 

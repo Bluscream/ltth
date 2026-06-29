@@ -22,10 +22,20 @@ const WebSocket = require('ws');
 const path = require('path');
 const BrainEngine = require('./brain/brain-engine');
 const {
+  buildLiveHostDefaults,
+  normalizeLiveHostConfig,
+  sanitizeLiveHostConfig,
+  mergeLiveHostSecrets,
+  applyLiveHostPreset
+} = require('./brain/live-host-config');
+const {
   createPlatformAdapter,
   getPlatformDefinition,
   listPlatformDefinitions
 } = require('./platforms');
+const { listAudioOutputDevices } = require('./brain/audio-devices');
+const EventDeduper = require('./brain/event-deduper');
+const SpeechState = require('./brain/speech-state');
 
 class AnimazingPalPlugin {
   constructor(api) {
@@ -38,10 +48,41 @@ class AnimazingPalPlugin {
     this.isConnected = false;
     this.reconnectTimer = null;
     this.reconnectAttempts = 0;
-    this.maxReconnectAttempts = 10;
+    this.maxReconnectAttempts = 0;
     
     // Brain Engine - AI Intelligence System
     this.brainEngine = null;
+    this.liveHostEventDeduper = new EventDeduper({ ttl: 120, maxSize: 5000 });
+    this.liveHostResponseTimes = [];
+    this.liveHostDiagnostics = {
+      dedupedEvents: 0,
+      rateLimitedResponses: 0,
+      lastDedupedSignature: null,
+      lastRateLimitedAt: null,
+      lastMovementTest: null,
+      lastIdleMotion: null,
+      lastTtsProbe: null,
+      lastSourceEventAt: null,
+      lastSourceEventType: null,
+      lastEventResult: null,
+      processedEvents: 0,
+      respondedEvents: 0,
+      skippedEvents: 0,
+      idleMotionSkipped: 0
+    };
+    this.liveHostIdleMotionTimer = null;
+    this.liveHostLastAvatarActionAt = 0;
+    this.liveHostIdleMotionSequence = 0;
+    this.liveHostBrowserHeartbeat = null;
+    this.liveHostSourceWatchdogTimer = null;
+    this.liveHostSourceReconnectInFlight = false;
+    this.liveHostSourceStatus = {
+      lastCheckedAt: null,
+      lastReconnectAt: null,
+      lastReconnectError: null,
+      reconnectAttempts: 0
+    };
+    this.speechState = new SpeechState();
 
     // Avatar platform registry
     this.platformAdapter = null;
@@ -110,13 +151,17 @@ class AnimazingPalPlugin {
     
     // Load configuration
     this.config = this.normalizeConfig(this.api.getConfig('config') || this.getDefaultConfig());
+    this.maxReconnectAttempts = this.config.maxReconnectAttempts;
     this.refreshEventCooldowns();
     this.platformAdapter = this.getActivePlatformAdapter();
     
     // Initialize Brain Engine with robust error handling
     try {
       this.brainEngine = new BrainEngine(this.api);
-      await this.brainEngine.initialize();
+      const brainInitialized = await this.brainEngine.initialize();
+      if (!brainInitialized) {
+        throw new Error('Brain Engine initialization returned false');
+      }
       
       // Configure brain with saved settings
       if (this.config.brain) {
@@ -138,32 +183,45 @@ class AnimazingPalPlugin {
     
     // Register TikTok event handlers
     this.registerTikTokEvents();
+
+    const source = this.config.brain?.liveHost?.source;
+    if (this.config.brain?.liveHost?.enabled && source?.autoConnect && source.username && this.api.tiktok?.connect) {
+      this.liveHostSourceTimer = setTimeout(() => {
+        this.api.tiktok.connect(source.username).catch(error => this.api.log(`Read-only LIVE source auto-connect failed: ${error.message}`, 'warn'));
+      }, 10000);
+    }
+    this.startLiveHostSourceWatchdog();
     
     // Auto-connect if enabled
     const activePlatformProfile = this.getPlatformProfile();
     if (this.config.enabled && activePlatformProfile.autoConnect) {
       const connected = await this.connect();
       if (!connected) {
-        this.api.log('Auto-connect failed, will retry on manual connect', 'warn');
+        this.api.log('Auto-connect failed, scheduling automatic retry', 'warn');
+        this.scheduleReconnect();
       }
       this.safeEmitStatus();
     }
+
+    this.startLiveHostIdleMotion();
     
     this.api.log('AnimazingPal Plugin initialized', 'info');
   }
 
   getDefaultConfig() {
     return {
-      enabled: false,
+      enabled: true,
       platform: {
         active: 'animaze',
         profiles: {
           animaze: {
             host: '127.0.0.1',
-            port: 8008,
+            port: 9000,
             autoConnect: true,
             reconnectOnDisconnect: true,
             reconnectDelay: 5000,
+            maxReconnectAttempts: 0,
+            connectionTimeoutMs: 10000,
             autoRefreshData: true,
             verboseLogging: false
           },
@@ -188,9 +246,11 @@ class AnimazingPalPlugin {
       },
       autoConnect: true,
       host: '127.0.0.1',
-      port: 8008,
+      port: 9000,
       reconnectOnDisconnect: true,
       reconnectDelay: 5000,
+      maxReconnectAttempts: 0,
+      connectionTimeoutMs: 10000,
       // Auto-refresh Animaze data on connect
       autoRefreshData: true,
       // Gift mappings - map TikTok gifts to Animaze actions
@@ -268,43 +328,43 @@ class AnimazingPalPlugin {
       eventActions: {
         follow: {
           enabled: true,
-          actionType: 'emote',     // 'emote', 'specialAction', 'pose', 'idle', 'chatMessage'
-          actionValue: null,       // itemName for emote, index for others
-          chatMessage: null,       // Optional message to send to ChatPal
+          actionType: 'specialAction', // 'emote', 'specialAction', 'pose', 'idle', 'chatMessage'
+          actionValue: null,
+          chatMessage: null,
           useEcho: null            // Per-event echo override (null = use global, true/false = override)
         },
         share: {
           enabled: true,
-          actionType: 'emote',
+          actionType: 'specialAction',
           actionValue: null,
           chatMessage: null,
           useEcho: null
         },
         subscribe: {
           enabled: true,
-          actionType: 'specialAction',
+          actionType: 'emote',
           actionValue: null,
-          chatMessage: 'Thank you {username} for subscribing!',
+          chatMessage: null,
           useEcho: null
         },
         like: {
-          enabled: false,
-          actionType: null,
+          enabled: true,
+          actionType: 'emote',
           actionValue: null,
           chatMessage: null,
           useEcho: null,
-          threshold: 10           // Only trigger after this many likes
+          threshold: 10
         },
         gift: {
           enabled: true,
           actionType: 'emote',        // Default: Emote triggern
           actionValue: null,          // User wählt selbst
-          chatMessage: 'Wow, danke {username} für {giftName}!',
+          chatMessage: null,
           useEcho: null
         },
         chat: {
-          enabled: false,
-          actionType: null,
+          enabled: true,
+          actionType: 'idle',
           actionValue: null,
           chatMessage: null,
           useEcho: null
@@ -318,12 +378,12 @@ class AnimazingPalPlugin {
       eventCooldowns: this.getDefaultEventCooldowns(),
       // Brain/AI settings
       brain: {
-        enabled: false,
+        enabled: true,
         standaloneMode: false,        // Standalone mode: TTS-only, no GPT calls
         forceTtsOnlyOnActions: false, // Force TTS-only (echo) for all automated actions
         openaiApiKey: null,
         model: 'gpt-4o-mini',      // Use efficient model by default
-        activePersonality: null,
+        activePersonality: 'entertainer',
         // Persona storage
         personaStoragePath: null,  // Will use plugin data directory
         // Memory settings
@@ -343,8 +403,9 @@ class AnimazingPalPlugin {
           like: false               // React to likes
         },
         // Rate limiting
-        maxResponsesPerMinute: 10,
-        chatResponseProbability: 0.3  // Respond to 30% of chats
+        maxResponsesPerMinute: 4,
+        chatResponseProbability: 0.1,
+        liveHost: buildLiveHostDefaults()
       },
       // Logic Matrix for event-driven actions
       logicMatrix: {
@@ -420,7 +481,7 @@ class AnimazingPalPlugin {
           autoConnect: true,
           autoRefreshData: true,
           chatToAvatar: {
-            enabled: true,
+            enabled: false,
             useEcho: false,
             prefix: '[Live]',
             maxLength: 180
@@ -948,6 +1009,10 @@ class AnimazingPalPlugin {
   normalizeConfig(config = {}) {
     const defaults = this.getDefaultConfig();
     const normalized = this.mergeConfigPatch(defaults, config);
+    normalized.brain.liveHost = normalizeLiveHostConfig(
+      normalized.brain.liveHost || {},
+      normalized.brain
+    );
 
     // Preserve legacy top-level Animaze settings while introducing
     // the platform profile structure for new targets.
@@ -976,6 +1041,8 @@ class AnimazingPalPlugin {
         autoConnect: config.autoConnect !== undefined ? config.autoConnect : normalized.platform.profiles.animaze.autoConnect,
         reconnectOnDisconnect: config.reconnectOnDisconnect !== undefined ? config.reconnectOnDisconnect : normalized.platform.profiles.animaze.reconnectOnDisconnect,
         reconnectDelay: config.reconnectDelay !== undefined ? config.reconnectDelay : normalized.platform.profiles.animaze.reconnectDelay,
+        maxReconnectAttempts: config.maxReconnectAttempts !== undefined ? config.maxReconnectAttempts : normalized.platform.profiles.animaze.maxReconnectAttempts,
+        connectionTimeoutMs: config.connectionTimeoutMs !== undefined ? config.connectionTimeoutMs : normalized.platform.profiles.animaze.connectionTimeoutMs,
         autoRefreshData: config.autoRefreshData !== undefined ? config.autoRefreshData : normalized.platform.profiles.animaze.autoRefreshData,
         verboseLogging: config.verboseLogging !== undefined ? config.verboseLogging : normalized.platform.profiles.animaze.verboseLogging
       };
@@ -987,10 +1054,56 @@ class AnimazingPalPlugin {
       normalized.autoConnect = normalized.platform.profiles.animaze.autoConnect;
       normalized.reconnectOnDisconnect = normalized.platform.profiles.animaze.reconnectOnDisconnect;
       normalized.reconnectDelay = normalized.platform.profiles.animaze.reconnectDelay;
+      const maxReconnectAttempts = parseInt(normalized.platform.profiles.animaze.maxReconnectAttempts, 10);
+      normalized.maxReconnectAttempts = Math.max(0, Math.min(100, Number.isFinite(maxReconnectAttempts) ? maxReconnectAttempts : 0));
+      normalized.connectionTimeoutMs = Math.max(1000, Math.min(120000, parseInt(normalized.platform.profiles.animaze.connectionTimeoutMs, 10) || 10000));
       normalized.autoRefreshData = normalized.platform.profiles.animaze.autoRefreshData;
       normalized.verboseLogging = normalized.platform.profiles.animaze.verboseLogging;
     }
 
+    normalized.eventActions = this.normalizeStandaloneEventActions(normalized.eventActions, defaults.eventActions);
+
+    return normalized;
+  }
+
+  normalizeStandaloneEventActions(eventActions = {}, defaults = {}) {
+    const standaloneDefaults = {
+      follow: { enabled: true, actionType: 'specialAction', actionValue: null, chatMessage: null, useEcho: null },
+      share: { enabled: true, actionType: 'specialAction', actionValue: null, chatMessage: null, useEcho: null },
+      subscribe: { enabled: true, actionType: 'emote', actionValue: null, chatMessage: null, useEcho: null },
+      like: { enabled: true, actionType: 'emote', actionValue: null, chatMessage: null, useEcho: null, threshold: 10 },
+      gift: { enabled: true, actionType: 'emote', actionValue: null, chatMessage: null, useEcho: null },
+      chat: { enabled: true, actionType: 'idle', actionValue: null, chatMessage: null, useEcho: null }
+    };
+    const legacyDefaults = {
+      follow: { actionType: 'emote', actionValue: null, chatMessage: null },
+      share: { actionType: 'emote', actionValue: null, chatMessage: null },
+      subscribe: { actionType: 'specialAction', actionValue: null, chatMessage: 'Thank you {username} for subscribing!' },
+      like: { enabled: false, actionType: null, actionValue: null, chatMessage: null, threshold: 10 },
+      gift: { actionType: 'emote', actionValue: null, chatMessage: 'Wow, danke {username} für {giftName}!' },
+      chat: { enabled: false, actionType: null, actionValue: null, chatMessage: null }
+    };
+    const normalized = { ...(eventActions || {}) };
+    for (const [eventType, defaultAction] of Object.entries(defaults || {})) {
+      const fallback = standaloneDefaults[eventType] || defaultAction;
+      const current = normalized[eventType] || {};
+      const legacy = legacyDefaults[eventType] || {};
+      const hasActionValue = current.actionValue !== null && current.actionValue !== undefined && current.actionValue !== '';
+      const message = String(current.chatMessage || '');
+      const isKnownLegacyMessage = message === legacy.chatMessage
+        || /^Wow,\s*danke\s+\{username\}.*\{giftName\}!$/i.test(message)
+        || /^Thank you\s+\{username\}\s+for subscribing!$/i.test(message);
+      const hasCustomMessage = current.chatMessage
+        && !isKnownLegacyMessage
+        && !message.toLocaleLowerCase().includes('chatpal');
+      const legacyShape = current.actionType === legacy.actionType
+        && !hasActionValue
+        && !hasCustomMessage
+        && (legacy.enabled === undefined || current.enabled === legacy.enabled);
+      normalized[eventType] = legacyShape || !normalized[eventType]
+        ? { ...fallback }
+        : { ...fallback, ...current };
+    }
     return normalized;
   }
 
@@ -1034,7 +1147,8 @@ class AnimazingPalPlugin {
         platformDefinition: platformState.definition,
         activePlatform: platformState.key,
         supportedPlatforms: this.getSupportedPlatforms(),
-        overrideBehaviors: this.overrideBehaviors
+        overrideBehaviors: this.overrideBehaviors,
+        liveHostRuntime: this.getLiveHostRuntimeStatus()
       });
     });
 
@@ -1060,6 +1174,7 @@ class AnimazingPalPlugin {
         }
 
         this.config = mergedConfig;
+        this.maxReconnectAttempts = mergedConfig.maxReconnectAttempts;
         this.refreshEventCooldowns();
         this.platformAdapter = this.getActivePlatformAdapter();
         this.api.setConfig('config', this.config);
@@ -1071,6 +1186,185 @@ class AnimazingPalPlugin {
       } catch (error) {
         this.api.log(`Config update error: ${error.message}`, 'error');
         res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.api.registerRoute('get', '/api/animazingpal/live-host/config', (req, res) => {
+      res.json({
+        success: true,
+        config: sanitizeLiveHostConfig(this.config.brain.liveHost),
+        presets: ['safe-live', 'production-24-7']
+      });
+    });
+
+    this.api.registerRoute('get', '/api/animazingpal/live-host/audio-devices', async (req, res) => {
+      try {
+        res.json({ success: true, devices: await listAudioOutputDevices() });
+      } catch (error) {
+        this.api.log(`Audio device discovery failed: ${error.message}`, 'warn');
+        res.json({ success: true, devices: [] });
+      }
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/preflight', (req, res) => {
+      try {
+        res.json({ success: true, preflight: this.evaluateLiveHostPreflight(req.body || {}) });
+      } catch (error) {
+        this.api.log(`Live host preflight failed: ${error.message}`, 'warn');
+        res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/browser-heartbeat', (req, res) => {
+      const heartbeat = this.recordLiveHostBrowserHeartbeat(req.body || {});
+      res.json({ success: true, heartbeat });
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/config', async (req, res) => {
+      try {
+        this.config.brain.liveHost = mergeLiveHostSecrets(this.config.brain.liveHost, req.body || {});
+        this.api.setConfig('config', this.config);
+        this.brainEngine?.configure({ ...this.config.brain, liveHost: this.config.brain.liveHost });
+        this.startLiveHostIdleMotion();
+        this.startLiveHostSourceWatchdog();
+        this.safeEmitStatus();
+        res.json({ success: true, config: sanitizeLiveHostConfig(this.config.brain.liveHost) });
+      } catch (error) {
+        this.api.log(`Live host config update failed: ${error.message}`, 'error');
+        res.status(400).json({ success: false, error: error.message });
+      }
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/preset', async (req, res) => {
+      try {
+        const preset = req.body?.preset || 'safe-live';
+        const liveHost = applyLiveHostPreset(this.config.brain.liveHost, preset);
+
+        if (['safe-live', 'production-24-7'].includes(preset)) {
+          const animazeProfile = {
+            ...this.getPlatformProfile('animaze'),
+            port: 9000,
+            autoConnect: true,
+            reconnectOnDisconnect: true,
+            reconnectDelay: 5000,
+            maxReconnectAttempts: 0,
+            connectionTimeoutMs: 10000,
+            autoRefreshData: true
+          };
+          this.config = this.normalizeConfig(this.mergeConfigPatch(this.config, {
+            enabled: true,
+            platform: {
+              active: 'animaze',
+              profiles: { animaze: animazeProfile }
+            },
+            host: animazeProfile.host,
+            port: animazeProfile.port,
+            autoConnect: animazeProfile.autoConnect,
+            reconnectOnDisconnect: animazeProfile.reconnectOnDisconnect,
+            reconnectDelay: animazeProfile.reconnectDelay,
+            maxReconnectAttempts: animazeProfile.maxReconnectAttempts,
+            connectionTimeoutMs: animazeProfile.connectionTimeoutMs,
+            autoRefreshData: animazeProfile.autoRefreshData,
+            brain: { liveHost }
+          }));
+          this.maxReconnectAttempts = this.config.maxReconnectAttempts;
+          this.platformAdapter = this.getActivePlatformAdapter();
+        } else {
+          this.config.brain.liveHost = liveHost;
+        }
+
+        this.api.setConfig('config', this.config);
+        this.brainEngine?.configure({ ...this.config.brain, liveHost: this.config.brain.liveHost });
+        this.startLiveHostIdleMotion();
+        this.startLiveHostSourceWatchdog();
+        res.json({ success: true, config: sanitizeLiveHostConfig(this.config.brain.liveHost) });
+      } catch (error) {
+        res.status(400).json({ success: false, error: error.message });
+      }
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/reset', async (req, res) => {
+      try {
+        const section = req.body?.section || 'all';
+        const defaults = buildLiveHostDefaults();
+        const current = this.config.brain.liveHost;
+        if (section === 'all') {
+          if (req.body?.clearSecrets) {
+            this.config.brain.liveHost = defaults;
+          } else {
+            const providerKeys = Object.fromEntries(Object.entries(current.providers || {}).map(([name, provider]) => [name, {
+              apiKey: provider.apiKey || ''
+            }]));
+            this.config.brain.liveHost = mergeLiveHostSecrets(defaults, { providers: providerKeys });
+          }
+        } else if (Object.prototype.hasOwnProperty.call(defaults, section)) {
+          const patch = { [section]: defaults[section] };
+          if (section === 'avatarBundles') patch.activeAvatarBundleId = defaults.activeAvatarBundleId;
+          if (section === 'providers') patch.provider = defaults.provider;
+          this.config.brain.liveHost = section === 'providers'
+            ? mergeLiveHostSecrets(current, patch)
+            : normalizeLiveHostConfig(this.mergeConfigPatch(current, patch));
+        } else {
+          return res.status(400).json({ success: false, error: `Unknown settings section: ${section}` });
+        }
+        this.api.setConfig('config', this.config);
+        this.brainEngine?.configure({ ...this.config.brain, liveHost: this.config.brain.liveHost });
+        this.startLiveHostIdleMotion();
+        this.startLiveHostSourceWatchdog();
+        res.json({ success: true, config: sanitizeLiveHostConfig(this.config.brain.liveHost) });
+      } catch (error) {
+        res.status(400).json({ success: false, error: error.message });
+      }
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/speak-test', async (req, res) => {
+      const result = await this.runLiveHostTtsProbe({
+        text: req.body?.text || 'AnimazingPal Sprachtest erfolgreich.',
+        speak: true
+      });
+      res.status(result?.success === false ? 400 : 200).json(result);
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/tts-probe', async (req, res) => {
+      const result = await this.runLiveHostTtsProbe(req.body || {});
+      res.status(result?.success === false ? 400 : 200).json(result);
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/avatar/activate', async (req, res) => {
+      const result = await this.activateAvatarBundle(req.body?.bundleId, { reason: 'manual-ui' });
+      res.status(result.success ? 200 : 400).json(result);
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/movement-test', async (req, res) => {
+      const result = await this.runLiveHostMovementTest(req.body || {});
+      res.status(result.success ? 200 : 400).json(result);
+    });
+
+    this.api.registerRoute('post', '/api/animazingpal/live-host/source/connect', async (req, res) => {
+      try {
+        const username = String(req.body?.username || this.config.brain.liveHost.source?.username || '').trim().replace(/^@/, '');
+        if (!/^[a-zA-Z0-9._-]{1,100}$/.test(username)) {
+          return res.status(400).json({ success: false, error: 'Invalid TikTok username' });
+        }
+        if (!this.api.tiktok?.connect) {
+          return res.status(503).json({ success: false, error: 'TikTok event source unavailable' });
+        }
+        await this.api.tiktok.connect(username);
+        this.config.brain.liveHost = normalizeLiveHostConfig({
+          ...this.config.brain.liveHost,
+          source: {
+            ...this.config.brain.liveHost.source,
+            username,
+            readOnly: true
+          }
+        }, this.config.brain);
+        this.config.brain.liveHost.viewerMemory.streamerId = username;
+        this.brainEngine?.setStreamerId(username);
+        this.api.setConfig('config', this.config);
+        this.startLiveHostSourceWatchdog();
+        res.json({ success: true, username, readOnly: true });
+      } catch (error) {
+        res.status(400).json({ success: false, error: error.message });
       }
     });
 
@@ -1286,17 +1580,6 @@ class AnimazingPalPlugin {
       res.json({ success, index });
     });
 
-    // Send message to ChatPal
-    this.api.registerRoute('post', '/api/animazingpal/chatpal', async (req, res) => {
-      const { message, useEcho } = req.body;
-      if (!message) {
-        return res.status(400).json({ success: false, error: 'Message is required' });
-      }
-      
-      const success = await this.sendChatMessage(message, useEcho);
-      res.json({ success, message });
-    });
-
     // Set override behavior
     this.api.registerRoute('post', '/api/animazingpal/override', async (req, res) => {
       const { behavior, value, ...params } = req.body;
@@ -1414,10 +1697,12 @@ class AnimazingPalPlugin {
     // Configure brain settings
     this.api.registerRoute('post', '/api/animazingpal/brain/config', async (req, res) => {
       try {
-        const brainConfig = req.body;
-        
-        // Update config
-        this.config.brain = { ...this.config.brain, ...brainConfig };
+        const brainConfig = { ...(req.body || {}) };
+        if (brainConfig.liveHost) {
+          brainConfig.liveHost = mergeLiveHostSecrets(this.config.brain.liveHost, brainConfig.liveHost);
+        }
+        if (!brainConfig.openaiApiKey) delete brainConfig.openaiApiKey;
+        this.config.brain = this.mergeConfigPatch(this.config.brain, brainConfig);
         this.api.setConfig('config', this.config);
         
         // Apply to brain engine
@@ -1426,7 +1711,7 @@ class AnimazingPalPlugin {
         }
         
         this.api.log('Brain config updated', 'info');
-        res.json({ success: true, config: this.config.brain });
+        res.json({ success: true, config: this.getSafeConfig().brain });
       } catch (error) {
         res.status(500).json({ success: false, error: error.message });
       }
@@ -1552,8 +1837,9 @@ class AnimazingPalPlugin {
       try {
         const response = await this.brainEngine.processChat(username, message, { forceRespond: true });
         
-        // Send to Animaze if connected and response generated
-        if (response && this.isConnected) {
+        if (response?.text && this.config.brain?.liveHost?.enabled) {
+          await this.speakHostResponse(response.text, { eventType: 'chat', username, userId: username });
+        } else if (response?.text && this.isConnected) {
           await this.sendChatMessage(response.text, false);
         }
         
@@ -1888,13 +2174,6 @@ class AnimazingPalPlugin {
       }
     });
 
-    // Client sends ChatPal message
-    this.api.registerSocket('animazingpal:chatpal', async (data) => {
-      if (data && data.message) {
-        await this.sendChatMessage(data.message, data.useEcho);
-      }
-    });
-
     // Client loads avatar
     this.api.registerSocket('animazingpal:load-avatar', async (data) => {
       if (data && data.name) {
@@ -1985,6 +2264,14 @@ class AnimazingPalPlugin {
     // Subscribe events
     this.api.registerTikTokEvent('subscribe', (data) => {
       this.handleSubscribeEvent(data);
+    });
+
+    this.api.registerTikTokEvent('join', (data) => {
+      this.processLiveHostEvent('join', data).catch(error => this.api.log(`Live host join error: ${error.message}`, 'warn'));
+      this.recordViewerbaseActivity('join', {
+        username: data.uniqueId || 'Someone',
+        nickname: data.nickname || data.uniqueId || 'Someone'
+      });
     });
 
     this.api.log('TikTok event handlers registered for AnimazingPal', 'info');
@@ -2079,8 +2366,6 @@ class AnimazingPalPlugin {
 
     return new Promise((resolve) => {
       let resolved = false; // Guard to prevent multiple resolve calls
-      const isInitialConnection = this.reconnectAttempts === 0; // Track if this is initial connection
-
       const safeResolve = (value) => {
         if (!resolved) {
           resolved = true;
@@ -2098,6 +2383,7 @@ class AnimazingPalPlugin {
 
         this.ws.on('open', async () => {
           this.isConnected = true;
+          this.reconnectTimer = null;
           this.reconnectAttempts = 0;
           this.api.log('Connected to Animaze successfully', 'info');
           
@@ -2140,9 +2426,7 @@ class AnimazingPalPlugin {
           this.api.log('Disconnected from Animaze', 'info');
           this.safeEmitStatus();
           
-          // Only trigger reconnect if this is not the initial connection AND we were previously connected
-          // This prevents reconnect loops during plugin initialization
-          if (!isInitialConnection && wasConnected && this.config.reconnectOnDisconnect && this.config.enabled) {
+          if (this.shouldReconnectAfterAnimazeClose(wasConnected)) {
             this.scheduleReconnect();
           }
         });
@@ -2185,7 +2469,7 @@ class AnimazingPalPlugin {
             }
             safeResolve(false);
           }
-        }, 10000);
+        }, this.config.connectionTimeoutMs || 10000);
 
       } catch (error) {
         const errorMsg = error.message || 'Unknown error during WebSocket initialization';
@@ -2253,7 +2537,11 @@ class AnimazingPalPlugin {
   }
 
   scheduleReconnect() {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+    if (this.reconnectTimer) {
+      return;
+    }
+
+    if (this.maxReconnectAttempts > 0 && this.reconnectAttempts >= this.maxReconnectAttempts) {
       this.api.log(`Max reconnect attempts (${this.maxReconnectAttempts}) reached. Please reconnect manually.`, 'warn');
       this.safeEmitStatus();
       return;
@@ -2264,23 +2552,40 @@ class AnimazingPalPlugin {
     // Linear backoff: base delay * attempt number
     const delay = this.config.reconnectDelay * this.reconnectAttempts;
     
-    this.api.log(`Scheduling reconnect attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts} in ${delay}ms...`, 'info');
+    const reconnectLimitLabel = this.maxReconnectAttempts > 0 ? this.maxReconnectAttempts : 'unlimited';
+    this.api.log(`Scheduling reconnect attempt ${this.reconnectAttempts}/${reconnectLimitLabel} in ${delay}ms...`, 'info');
     
     if (this.config && this.config.verboseLogging) {
       this.api.log(`Reconnect delay calculated: ${this.config.reconnectDelay}ms * ${this.reconnectAttempts} = ${delay}ms`, 'debug');
     }
     
     this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
       try {
-        this.api.log(`Attempting reconnection (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})...`, 'info');
-        await this.connect();
+        this.api.log(`Attempting reconnection (attempt ${this.reconnectAttempts}/${reconnectLimitLabel})...`, 'info');
+        const connected = await this.connect();
+        if (!connected && this.config?.reconnectOnDisconnect) {
+          this.scheduleReconnect();
+        }
       } catch (error) {
         this.api.log(`Reconnect attempt ${this.reconnectAttempts} failed: ${error.message}`, 'error');
         if (this.config && this.config.verboseLogging) {
           this.api.log(`Reconnect error stack: ${error.stack}`, 'debug');
         }
+        if (this.config?.reconnectOnDisconnect) {
+          this.scheduleReconnect();
+        }
       }
     }, delay);
+  }
+
+  shouldReconnectAfterAnimazeClose(wasConnected) {
+    return Boolean(
+      wasConnected
+      && this.config
+      && this.config.enabled
+      && this.config.reconnectOnDisconnect
+    );
   }
 
   handleAnimazeMessage(data) {
@@ -3147,10 +3452,1312 @@ class AnimazingPalPlugin {
     return intent;
   }
 
+  async speakHostResponse(message, options = {}) {
+    this.ensureLiveHostRuntime();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    if (!liveHost.enabled || !liveHost.tts.enabled || !message) {
+      return { success: false, blocked: true, reason: 'host_tts_disabled' };
+    }
+
+    const ttsPlugin = this.api.getPluginInstance?.('tts') || this.api.getPlugin?.('tts');
+    if (!ttsPlugin || typeof ttsPlugin.speak !== 'function') {
+      this.api.log('AnimazingPal host speech skipped: TTS plugin unavailable', 'warn');
+      return { success: false, blocked: true, reason: 'tts_plugin_unavailable' };
+    }
+
+    const eventConfig = liveHost.events[options.eventType] || {};
+    const activeBundle = liveHost.avatarBundles.find(bundle => bundle.id === liveHost.activeAvatarBundleId) || {};
+    const pick = (eventValue, bundleValue, globalValue) => {
+      if (eventValue !== null && eventValue !== undefined && eventValue !== '') return eventValue;
+      if (bundleValue !== null && bundleValue !== undefined && bundleValue !== '') return bundleValue;
+      return globalValue;
+    };
+    const request = {
+      text: String(message).slice(0, liveHost.response.maxCharacters),
+      userId: options.userId || 'animazingpal-host',
+      username: options.username || 'AnimazingPal',
+      voiceId: pick(eventConfig.voiceId, activeBundle.voiceId, liveHost.tts.voiceId) || null,
+      engine: 'fishaudio',
+      source: 'animazingpal',
+      teamLevel: 99,
+      priority: pick(eventConfig.priority, activeBundle.priority, liveHost.tts.priority),
+      emotion: pick(eventConfig.emotion, activeBundle.emotion, liveHost.tts.emotion),
+      pitch: pick(eventConfig.pitch, activeBundle.pitch, liveHost.tts.pitch),
+      volume: pick(eventConfig.volume, activeBundle.volume, liveHost.tts.volume),
+      speed: pick(eventConfig.speed, activeBundle.speed, liveHost.tts.speed),
+      streaming: liveHost.tts.streaming,
+      duckOtherAudio: liveHost.tts.duckOtherAudio
+    };
+
+    try {
+      this.speechState.markStarted();
+      const result = await ttsPlugin.speak(request);
+      this.api.emit('animazingpal:host-speech', {
+        eventType: options.eventType || 'manual',
+        username: request.username,
+        success: result?.success !== false && !result?.blocked,
+        id: result?.id || null
+      });
+      return result;
+    } catch (error) {
+      this.api.log(`AnimazingPal host speech failed: ${error.message}`, 'error');
+      return { success: false, error: error.message };
+    } finally {
+      this.speechState.markEnded();
+    }
+  }
+
+  async runLiveHostTtsProbe(options = {}) {
+    this.ensureLiveHostRuntime();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const ttsPlugin = this.api.getPluginInstance?.('tts') || this.api.getPlugin?.('tts');
+    const queueInfo = ttsPlugin?.queueManager?.getInfo?.() || null;
+    const result = {
+      success: false,
+      checkedAt: new Date().toISOString(),
+      speak: options.speak === true,
+      engine: ttsPlugin?.config?.defaultEngine || liveHost.tts.engine || 'fishaudio',
+      enabled: liveHost.enabled && liveHost.tts.enabled,
+      pluginAvailable: Boolean(ttsPlugin && (ttsPlugin.isInitialized !== false) && (ttsPlugin.initialized !== false)),
+      queue: queueInfo,
+      error: null,
+      ttsResult: null
+    };
+
+    if (!result.enabled) {
+      result.error = 'LiveHost TTS is disabled';
+    } else if (!result.pluginAvailable || typeof ttsPlugin?.speak !== 'function') {
+      result.error = 'TTS plugin unavailable';
+    } else if (!result.speak) {
+      result.success = true;
+    } else {
+      const speech = await this.speakHostResponse(options.text || 'AnimazingPal Sprachtest erfolgreich.', {
+        username: 'AnimazingPal',
+        eventType: 'manual',
+        userId: 'animazingpal-tts-probe'
+      });
+      result.ttsResult = speech;
+      result.success = speech?.success !== false;
+      if (!result.success) {
+        result.error = speech?.error || speech?.reason || 'TTS speech failed';
+      }
+    }
+
+    this.liveHostDiagnostics.lastTtsProbe = result;
+    this.safeEmitStatus();
+    return result;
+  }
+
+  ensureLiveHostRuntime() {
+    if (!this.liveHostEventDeduper) {
+      this.liveHostEventDeduper = new EventDeduper({ ttl: 120, maxSize: 5000 });
+    }
+    if (!Array.isArray(this.liveHostResponseTimes)) {
+      this.liveHostResponseTimes = [];
+    }
+    if (!this.liveHostDiagnostics) {
+      this.liveHostDiagnostics = {
+        dedupedEvents: 0,
+        rateLimitedResponses: 0,
+        lastDedupedSignature: null,
+        lastRateLimitedAt: null,
+        lastMovementTest: null,
+        lastIdleMotion: null,
+        lastTtsProbe: null,
+        lastSourceEventAt: null,
+        lastSourceEventType: null,
+        lastEventResult: null,
+        processedEvents: 0,
+        respondedEvents: 0,
+        skippedEvents: 0,
+        idleMotionSkipped: 0
+      };
+    } else if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastMovementTest')) {
+      this.liveHostDiagnostics.lastMovementTest = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastIdleMotion')) {
+      this.liveHostDiagnostics.lastIdleMotion = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastTtsProbe')) {
+      this.liveHostDiagnostics.lastTtsProbe = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastSourceEventAt')) {
+      this.liveHostDiagnostics.lastSourceEventAt = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastSourceEventType')) {
+      this.liveHostDiagnostics.lastSourceEventType = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'lastEventResult')) {
+      this.liveHostDiagnostics.lastEventResult = null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'processedEvents')) {
+      this.liveHostDiagnostics.processedEvents = 0;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'respondedEvents')) {
+      this.liveHostDiagnostics.respondedEvents = 0;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'skippedEvents')) {
+      this.liveHostDiagnostics.skippedEvents = 0;
+    }
+    if (!Object.prototype.hasOwnProperty.call(this.liveHostDiagnostics, 'idleMotionSkipped')) {
+      this.liveHostDiagnostics.idleMotionSkipped = 0;
+    }
+    if (!this.speechState) {
+      this.speechState = new SpeechState();
+    }
+    if (!this.liveHostSourceStatus) {
+      this.liveHostSourceStatus = {
+        lastCheckedAt: null,
+        lastReconnectAt: null,
+        lastReconnectError: null,
+        reconnectAttempts: 0
+      };
+    }
+  }
+
+  getLiveHostEventSignature(eventType, data = {}) {
+    const user = data.userId || data.uniqueId || data.username || data.nickname || 'anonymous';
+    if (data.msgId || data.messageId || data.eventId || data.id) {
+      return this.liveHostEventDeduper.generateSignature(eventType, {
+        id: data.msgId || data.messageId || data.eventId || data.id,
+        user
+      });
+    }
+    const base = { user };
+    if (eventType === 'chat') base.comment = String(data.comment || '').trim().slice(0, 500);
+    if (eventType === 'gift') {
+      base.giftId = data.giftId || '';
+      base.giftName = data.giftName || '';
+      base.repeatCount = data.repeatCount || 1;
+      base.diamondCount = data.diamondCount || 0;
+    }
+    if (eventType === 'like') base.likeCount = data.likeCount || 0;
+    if (eventType === 'share' || eventType === 'follow' || eventType === 'subscribe' || eventType === 'join') {
+      base.type = eventType;
+    }
+    return this.liveHostEventDeduper.generateSignature(eventType, base);
+  }
+
+  isDuplicateLiveHostEvent(eventType, data = {}) {
+    this.ensureLiveHostRuntime();
+    const signature = this.getLiveHostEventSignature(eventType, data);
+    const duplicate = this.liveHostEventDeduper.hasSeen(signature);
+    if (duplicate) {
+      this.liveHostDiagnostics.dedupedEvents += 1;
+      this.liveHostDiagnostics.lastDedupedSignature = signature;
+    }
+    return { duplicate, signature };
+  }
+
+  canUseLiveHostResponseSlot(liveHost = buildLiveHostDefaults()) {
+    this.ensureLiveHostRuntime();
+    const now = Date.now();
+    const limit = Math.max(1, Number(liveHost.response?.maxResponsesPerMinute) || 10);
+    this.liveHostResponseTimes = this.liveHostResponseTimes.filter(timestamp => now - timestamp < 60000);
+    if (this.liveHostResponseTimes.length >= limit) {
+      this.liveHostDiagnostics.rateLimitedResponses += 1;
+      this.liveHostDiagnostics.lastRateLimitedAt = new Date(now).toISOString();
+      return false;
+    }
+    return true;
+  }
+
+  recordLiveHostResponseSlot() {
+    this.ensureLiveHostRuntime();
+    this.liveHostResponseTimes.push(Date.now());
+  }
+
+  recordLiveHostSourceEvent(eventType) {
+    this.ensureLiveHostRuntime();
+    this.liveHostDiagnostics.lastSourceEventAt = new Date().toISOString();
+    this.liveHostDiagnostics.lastSourceEventType = eventType || 'unknown';
+  }
+
+  recordLiveHostEventOutcome(eventType, result = {}) {
+    this.ensureLiveHostRuntime();
+    const responded = result.responded === true;
+    const decisionReasons = result.decision?.respond === false
+      ? (Array.isArray(result.decision.reasons) && result.decision.reasons.length > 0 ? result.decision.reasons : ['low_signal'])
+      : [];
+    const reason = result.reason
+      || (result.duplicate ? 'duplicate' : null)
+      || (result.rateLimited ? 'rate-limited' : null)
+      || (result.decision?.respond === false ? `decision:${decisionReasons.join(',')}` : null)
+      || (responded ? 'responded' : 'skipped');
+    const outcome = {
+      eventType: eventType || 'unknown',
+      handled: result.handled !== false,
+      responded,
+      reason,
+      checkedAt: new Date().toISOString(),
+      decision: result.decision || null
+    };
+    this.liveHostDiagnostics.processedEvents = (this.liveHostDiagnostics.processedEvents || 0) + 1;
+    if (responded) {
+      this.liveHostDiagnostics.respondedEvents = (this.liveHostDiagnostics.respondedEvents || 0) + 1;
+    } else {
+      this.liveHostDiagnostics.skippedEvents = (this.liveHostDiagnostics.skippedEvents || 0) + 1;
+    }
+    this.liveHostDiagnostics.lastEventResult = outcome;
+    return outcome;
+  }
+
+  getLiveHostSourceEventStatus(liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {})) {
+    this.ensureLiveHostRuntime();
+    const thresholdMs = Math.max(30000, Number(liveHost.source?.eventStaleMs) || 300000);
+    const lastSourceEventAt = this.liveHostDiagnostics.lastSourceEventAt || null;
+    const timestamp = lastSourceEventAt ? Date.parse(lastSourceEventAt) : NaN;
+    const ageMs = Number.isFinite(timestamp) ? Date.now() - timestamp : null;
+    return {
+      seen: Boolean(lastSourceEventAt && Number.isFinite(timestamp)),
+      lastEventAt: Number.isFinite(timestamp) ? lastSourceEventAt : null,
+      eventType: this.liveHostDiagnostics.lastSourceEventType || null,
+      ageMs,
+      thresholdMs,
+      stale: Number.isFinite(ageMs) ? ageMs > thresholdMs : false
+    };
+  }
+
+  getLiveHostRuntimeStatus() {
+    this.ensureLiveHostRuntime();
+    const browserHeartbeat = this.getLiveHostBrowserHeartbeatStatus();
+    const sourceStatus = this.getLiveHostSourceStatus();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const sourceEventStatus = this.getLiveHostSourceEventStatus(liveHost);
+    return {
+      speaking: this.speechState.isSpeaking(),
+      speechDurationMs: this.speechState.getSpeechDuration(),
+      dedupeCacheSize: this.liveHostEventDeduper.size(),
+      responseSlotsUsedLastMinute: this.liveHostResponseTimes.filter(timestamp => Date.now() - timestamp < 60000).length,
+      animazeConnected: this.isConnected,
+      animazeReconnectScheduled: Boolean(this.reconnectTimer),
+      animazeReconnectAttempts: this.reconnectAttempts,
+      browserHeartbeat,
+      sourceStatus,
+      sourceEventStatus,
+      diagnostics: { ...this.liveHostDiagnostics }
+    };
+  }
+
+  getLiveHostSourceStatus() {
+    this.ensureLiveHostRuntime();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const source = liveHost.source || {};
+    const tiktok = this.api.tiktok || {};
+    const active = typeof tiktok.isActive === 'function'
+      ? tiktok.isActive()
+      : (typeof tiktok.isConnected === 'function' ? tiktok.isConnected() : !!tiktok.connected);
+    const currentUsername = String(tiktok.currentUsername || tiktok.username || '').replace(/^@/, '');
+    const desiredUsername = String(source.username || '').replace(/^@/, '');
+    const connectedToSource = Boolean(active && desiredUsername && (!currentUsername || currentUsername.toLowerCase() === desiredUsername.toLowerCase()));
+    return {
+      configured: Boolean(desiredUsername),
+      username: desiredUsername,
+      currentUsername,
+      connected: Boolean(active),
+      connectedToSource,
+      autoConnect: source.autoConnect === true,
+      readOnly: source.readOnly !== false,
+      reconnectInFlight: this.liveHostSourceReconnectInFlight === true,
+      ...this.liveHostSourceStatus
+    };
+  }
+
+  stopLiveHostSourceWatchdog() {
+    if (this.liveHostSourceWatchdogTimer) {
+      clearTimeout(this.liveHostSourceWatchdogTimer);
+      this.liveHostSourceWatchdogTimer = null;
+    }
+  }
+
+  startLiveHostSourceWatchdog() {
+    this.stopLiveHostSourceWatchdog();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    if (!liveHost.enabled || !liveHost.source?.autoConnect || !liveHost.source?.username || !this.api.tiktok?.connect) {
+      return false;
+    }
+    this.liveHostSourceWatchdogTimer = setTimeout(() => {
+      this.liveHostSourceWatchdogTimer = null;
+      this.runLiveHostSourceWatchdog().finally(() => this.startLiveHostSourceWatchdog());
+    }, liveHost.source.watchdogIntervalMs);
+    return true;
+  }
+
+  async runLiveHostSourceWatchdog() {
+    const status = this.getLiveHostSourceStatus();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const eventStatus = this.getLiveHostSourceEventStatus(liveHost);
+    const staleConnectedSource = status.connectedToSource && eventStatus.stale && liveHost.source?.reconnectOnEventStale;
+    this.liveHostSourceStatus.lastCheckedAt = new Date().toISOString();
+    if (!status.configured || !status.autoConnect || (!staleConnectedSource && status.connectedToSource) || this.liveHostSourceReconnectInFlight || !this.api.tiktok?.connect) {
+      return { reconnected: false, status: this.getLiveHostSourceStatus() };
+    }
+
+    this.liveHostSourceReconnectInFlight = true;
+    this.liveHostSourceStatus.reconnectAttempts = (this.liveHostSourceStatus.reconnectAttempts || 0) + 1;
+    try {
+      await this.api.tiktok.connect(status.username);
+      this.liveHostSourceStatus.lastReconnectAt = new Date().toISOString();
+      this.liveHostSourceStatus.lastReconnectError = null;
+      this.api.log(`Live host source reconnected read-only to @${status.username}${staleConnectedSource ? ' after stale events' : ''}`, 'info');
+      return { reconnected: true, reason: staleConnectedSource ? 'stale-events' : 'disconnected', status: this.getLiveHostSourceStatus() };
+    } catch (error) {
+      this.liveHostSourceStatus.lastReconnectError = error.message;
+      this.api.log(`Live host source reconnect failed for @${status.username}: ${error.message}`, 'warn');
+      return { reconnected: false, error: error.message, status: this.getLiveHostSourceStatus() };
+    } finally {
+      this.liveHostSourceReconnectInFlight = false;
+      this.safeEmitStatus();
+    }
+  }
+
+  recordLiveHostBrowserHeartbeat(payload = {}) {
+    const browser = payload.browser || payload || {};
+    const playback = browser.playback || {};
+    const routing = playback.lastRouting || {};
+    const now = Date.now();
+    this.liveHostBrowserHeartbeat = {
+      receivedAt: new Date(now).toISOString(),
+      receivedAtMs: now,
+      sinkSupported: browser.sinkSupported !== false,
+      audioUnlocked: browser.audioUnlocked === true,
+      configuredOutputDeviceAvailable: browser.configuredOutputDeviceAvailable !== false,
+      selectedOutputDeviceId: String(browser.selectedOutputDeviceId || '').slice(0, 500),
+      playback: {
+        status: String(playback.status || 'unknown').slice(0, 80),
+        lastError: playback.lastError ? String(playback.lastError).slice(0, 500) : '',
+        lastRouting: {
+          routed: routing.routed === undefined ? null : routing.routed === true,
+          reason: routing.reason ? String(routing.reason).slice(0, 500) : ''
+        }
+      }
+    };
+    return this.getLiveHostBrowserHeartbeatStatus(now);
+  }
+
+  getLiveHostBrowserHeartbeatStatus(now = Date.now()) {
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const thresholdMs = Math.max(5000, Number(liveHost.diagnostics?.browserHeartbeatStaleMs) || 30000);
+    if (!this.liveHostBrowserHeartbeat) {
+      return {
+        present: false,
+        stale: true,
+        ageMs: null,
+        receivedAt: null,
+        thresholdMs
+      };
+    }
+    const ageMs = Math.max(0, now - Number(this.liveHostBrowserHeartbeat.receivedAtMs || 0));
+    return {
+      ...this.liveHostBrowserHeartbeat,
+      present: true,
+      stale: ageMs > thresholdMs,
+      thresholdMs,
+      ageMs
+    };
+  }
+
+  async runLiveHostMovementTest(options = {}) {
+    this.ensureLiveHostRuntime();
+    const requestedIndex = options.index !== undefined ? Number(options.index) : null;
+    const specialActions = Array.isArray(this.animazeData?.specialActions) ? this.animazeData.specialActions : [];
+    const candidate = Number.isFinite(requestedIndex)
+      ? specialActions.find(action => Number(action.index) === requestedIndex)
+      : specialActions.find(action => /hello|wave|dance|shrug/i.test(action.animName || action.friendlyName || '')) || specialActions[0];
+
+    const result = {
+      success: false,
+      checkedAt: new Date().toISOString(),
+      platform: this.getActivePlatformKey(),
+      actionType: 'specialAction',
+      index: candidate?.index ?? requestedIndex,
+      name: candidate?.animName || candidate?.friendlyName || null,
+      error: null
+    };
+
+    if (!this.isConnected) {
+      result.error = 'Animaze is not connected';
+      this.liveHostDiagnostics.lastMovementTest = result;
+      return result;
+    }
+
+    if (result.index === undefined || result.index === null || Number.isNaN(Number(result.index))) {
+      result.error = 'No Animaze special action is available for movement testing';
+      this.liveHostDiagnostics.lastMovementTest = result;
+      return result;
+    }
+
+    try {
+      result.success = await this.triggerSpecialAction(result.index);
+      if (!result.success) {
+        result.error = 'Animaze command was not accepted by the socket layer';
+      }
+    } catch (error) {
+      result.error = error.message;
+    }
+
+    this.liveHostDiagnostics.lastMovementTest = result;
+    if (result.success) {
+      this.liveHostLastAvatarActionAt = Date.now();
+    }
+    return result;
+  }
+
+  stopLiveHostIdleMotion() {
+    if (this.liveHostIdleMotionTimer) {
+      clearTimeout(this.liveHostIdleMotionTimer);
+      this.liveHostIdleMotionTimer = null;
+    }
+  }
+
+  startLiveHostIdleMotion() {
+    this.stopLiveHostIdleMotion();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    if (!this.config?.enabled || !liveHost.enabled || !liveHost.idleMotion?.enabled) {
+      return false;
+    }
+    this.scheduleLiveHostIdleMotion(liveHost);
+    return true;
+  }
+
+  scheduleLiveHostIdleMotion(liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {})) {
+    if (this.liveHostIdleMotionTimer || !liveHost.enabled || !liveHost.idleMotion?.enabled) {
+      return;
+    }
+    const idleMotion = liveHost.idleMotion;
+    const interval = Math.max(3000, Number(idleMotion.intervalMs) || 15000);
+    const jitter = Math.max(0, Number(idleMotion.jitterMs) || 0);
+    const delay = interval + (jitter ? Math.round(Math.random() * jitter) : 0);
+    this.liveHostIdleMotionTimer = setTimeout(async () => {
+      this.liveHostIdleMotionTimer = null;
+      try {
+        await this.runLiveHostIdleMotionTick();
+      } catch (error) {
+        this.api.log(`Live host idle motion failed: ${error.message}`, 'warn');
+      } finally {
+        this.startLiveHostIdleMotion();
+      }
+    }, delay);
+  }
+
+  selectLiveHostIdleMotionAction(idleMotion = {}, options = {}) {
+    const preferred = Array.isArray(idleMotion.preferNames) ? idleMotion.preferNames : [];
+    const avoided = Array.isArray(idleMotion.avoidNames) ? idleMotion.avoidNames : [];
+    const matches = (item, needles) => {
+      const label = String(item.animName || item.friendlyName || item.itemName || item.name || '').toLocaleLowerCase();
+      return needles.some(needle => label.includes(String(needle).toLocaleLowerCase()));
+    };
+    const pickFrom = (items, actionType) => {
+      const usable = (Array.isArray(items) ? items : []).filter(item => !matches(item, avoided));
+      const item = usable.find(candidate => matches(candidate, preferred)) || usable[0];
+      if (!item) return null;
+      return {
+        actionType,
+        actionValue: actionType === 'emote' ? (item.itemName || item.friendlyName) : item.index,
+        name: item.animName || item.friendlyName || item.itemName || item.name || String(item.index)
+      };
+    };
+
+    const preferredType = options.preferredType || idleMotion.actionType;
+    const pickEmote = () => idleMotion.includeEmotes ? pickFrom(this.animazeData.emotes, 'emote') : null;
+
+    if (preferredType === 'emote') {
+      return pickEmote()
+        || (idleMotion.fallbackToSpecialAction ? pickFrom(this.animazeData.specialActions, 'specialAction') : null)
+        || pickFrom(this.animazeData.idleAnims, 'idle');
+    }
+
+    if (preferredType === 'specialAction') {
+      return pickFrom(this.animazeData.specialActions, 'specialAction')
+        || pickEmote()
+        || (idleMotion.fallbackToSpecialAction ? pickFrom(this.animazeData.idleAnims, 'idle') : null);
+    }
+
+    return pickFrom(this.animazeData.idleAnims, 'idle')
+      || (idleMotion.fallbackToSpecialAction ? pickFrom(this.animazeData.specialActions, 'specialAction') : null)
+      || pickEmote();
+  }
+
+  async runLiveHostIdleMotionTick(now = Date.now()) {
+    this.ensureLiveHostRuntime();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const idleMotion = liveHost.idleMotion || {};
+    const result = {
+      success: false,
+      triggered: false,
+      checkedAt: new Date(now).toISOString(),
+      reason: null,
+      actionType: null,
+      actionValue: null,
+      name: null
+    };
+
+    if (!this.config?.enabled || !liveHost.enabled || !idleMotion.enabled) {
+      result.reason = 'disabled';
+    } else if (!this.isConnected) {
+      result.reason = 'animaze-disconnected';
+    } else if (idleMotion.pauseWhileSpeaking && this.speechState?.isSpeaking()) {
+      result.reason = 'speaking';
+    } else if (now - (this.liveHostLastAvatarActionAt || 0) < idleMotion.cooldownAfterActionMs) {
+      result.reason = 'cooldown';
+    } else {
+      this.liveHostIdleMotionSequence = (this.liveHostIdleMotionSequence || 0) + 1;
+      let preferredType = idleMotion.actionType;
+      if (idleMotion.alternateActionTypes && idleMotion.fallbackToSpecialAction) {
+        const rotation = idleMotion.includeEmotes ? ['idle', 'specialAction', 'emote'] : ['idle', 'specialAction'];
+        const start = Math.max(0, rotation.indexOf(idleMotion.actionType));
+        preferredType = rotation[(start + this.liveHostIdleMotionSequence - 1) % rotation.length];
+      }
+      const action = this.selectLiveHostIdleMotionAction(idleMotion, { preferredType });
+      if (!action) {
+        result.reason = 'no-action';
+      } else {
+        result.actionType = action.actionType;
+        result.actionValue = action.actionValue;
+        result.name = action.name;
+        if (action.actionType === 'idle') {
+          result.success = await this.triggerIdle(action.actionValue);
+        } else if (action.actionType === 'specialAction') {
+          result.success = await this.triggerSpecialAction(action.actionValue);
+        } else if (action.actionType === 'emote') {
+          result.success = await this.triggerEmote(action.actionValue);
+        }
+        result.triggered = result.success;
+        result.reason = result.success ? 'triggered' : 'send-failed';
+        if (result.success) {
+          this.liveHostLastAvatarActionAt = now;
+        }
+      }
+    }
+
+    if (!result.success) {
+      this.liveHostDiagnostics.idleMotionSkipped = (this.liveHostDiagnostics.idleMotionSkipped || 0) + 1;
+    }
+    this.liveHostDiagnostics.lastIdleMotion = result;
+    this.safeEmitStatus();
+    return result;
+  }
+
+  evaluateLiveHostPreflight(options = {}) {
+    this.ensureLiveHostRuntime();
+    const liveHost = normalizeLiveHostConfig(this.config?.brain?.liveHost || {}, this.config?.brain || {});
+    const heartbeatStatus = this.getLiveHostBrowserHeartbeatStatus();
+    const hasInlineBrowserState = !!options.browser;
+    const browser = options.browser || (heartbeatStatus.present ? heartbeatStatus : {});
+    const checks = [];
+    const add = (id, status, label, detail, action = null) => {
+      checks.push({ id, status, label, detail, ...(action ? { action } : {}) });
+    };
+
+    add(
+      'liveHost.enabled',
+      liveHost.enabled ? 'ok' : 'error',
+      'Live Host',
+      liveHost.enabled ? 'Live Host ist aktiviert.' : 'Live Host ist deaktiviert.',
+      liveHost.enabled ? null : 'Live Host im Standalone-Tab aktivieren.'
+    );
+
+    const provider = liveHost.providers?.[liveHost.provider] || {};
+    const providerNeedsKey = liveHost.provider !== 'ollama' || /ollama\.com/i.test(provider.baseUrl || '') || !/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(provider.baseUrl || '');
+    const providerHasKey = Boolean(provider.apiKey);
+    add(
+      'provider.credentials',
+      providerNeedsKey && !providerHasKey ? 'error' : 'ok',
+      'Brain Provider',
+      providerNeedsKey && !providerHasKey
+        ? `${liveHost.provider} braucht einen gespeicherten API-Key.`
+        : `${liveHost.provider} ist konfiguriert.`,
+      providerNeedsKey && !providerHasKey ? 'API-Key im Brain-Provider-Bereich speichern oder lokalen Ollama-Endpunkt setzen.' : null
+    );
+
+    const ttsPlugin = this.api.getPluginInstance?.('tts')
+      || this.api.getPlugin?.('tts')
+      || this.api.pluginLoader?.getPluginInstance?.('tts');
+    const ttsInitialized = Boolean(ttsPlugin && (ttsPlugin.isInitialized !== false) && (ttsPlugin.initialized !== false));
+    const ttsEngine = ttsPlugin?.config?.defaultEngine || liveHost.tts.engine || 'fishaudio';
+    const lastTtsProbe = this.liveHostDiagnostics.lastTtsProbe;
+    const ttsProbeAgeMs = lastTtsProbe?.checkedAt ? Date.now() - Date.parse(lastTtsProbe.checkedAt) : null;
+    const ttsProbeStaleMs = Math.max(30000, Number(liveHost.tts?.probeStaleMs) || 300000);
+    const ttsProbeIsStale = lastTtsProbe?.success === true && (!Number.isFinite(ttsProbeAgeMs) || ttsProbeAgeMs > ttsProbeStaleMs);
+    add(
+      'tts.plugin',
+      liveHost.tts.enabled && ttsInitialized ? 'ok' : 'error',
+      'Fish.audio / TTS',
+      liveHost.tts.enabled
+        ? (ttsInitialized ? `TTS-Plugin ist bereit (${ttsEngine}).` : 'TTS-Plugin ist nicht verfügbar oder nicht initialisiert.')
+        : 'LiveHost-TTS ist deaktiviert.',
+      liveHost.tts.enabled && ttsInitialized ? null : 'TTS-Plugin aktivieren und Fish.audio konfigurieren.'
+    );
+    add(
+      'tts.probe',
+      ttsProbeIsStale ? 'warn' : (lastTtsProbe?.success ? 'ok' : (lastTtsProbe ? 'error' : 'warn')),
+      'TTS Pipeline-Probe',
+      lastTtsProbe
+        ? (ttsProbeIsStale
+          ? `Letzte TTS-Probe ist stale (${Number.isFinite(ttsProbeAgeMs) ? `${ttsProbeAgeMs}ms` : 'unbekanntes Alter'} > ${ttsProbeStaleMs}ms).`
+          : (lastTtsProbe.success
+          ? `Letzte TTS-Probe ok (${lastTtsProbe.engine}, ${lastTtsProbe.checkedAt}).`
+          : `Letzte TTS-Probe fehlgeschlagen: ${lastTtsProbe.error || 'unbekannt'}.`))
+        : 'Noch keine TTS-Probe in dieser Laufzeit ausgefuehrt.',
+      lastTtsProbe?.success && !ttsProbeIsStale ? null : 'Im Fish.audio-Bereich Sprachtest oder TTS-Probe ausfuehren.'
+    );
+
+    const queueInfo = ttsPlugin?.queueManager?.getInfo?.() || null;
+    const queueSize = Number(queueInfo?.size || 0);
+    const queueMaxSize = Math.max(1, Number(queueInfo?.maxSize || 100));
+    const queueWarnRatio = Math.min(1, Math.max(0, Number(liveHost.response?.queueWarnRatio ?? 0.8)));
+    if (!queueInfo) {
+      add('tts.queue', 'warn', 'TTS Queue', 'Queue-Status nicht verfuegbar; Backpressure kann nicht bewertet werden.', 'TTS-Plugin Queue-Diagnose pruefen oder TTS-Probe ausfuehren.');
+    } else if (queueSize >= queueMaxSize * queueWarnRatio) {
+      add('tts.queue', 'warn', 'TTS Queue', `Queue wirkt überfüllt: ${queueInfo.size}/${queueInfo.maxSize}.`, 'Queue leeren oder Antwortlimit senken.');
+    } else {
+      add('tts.queue', 'ok', 'TTS Queue', queueInfo ? `Queue: ${queueInfo.size || 0}/${queueInfo.maxSize || 100}.` : 'Queue-Status nicht verfügbar, TTS-Plugin antwortet aber.');
+    }
+
+    const hasOutputDevice = Boolean(liveHost.audio.outputDeviceId);
+    const sinkSupported = browser.sinkSupported !== false;
+    const audioUnlocked = browser.audioUnlocked === true;
+    const outputDeviceAvailable = browser.configuredOutputDeviceAvailable !== false;
+    const playback = browser.playback || {};
+    const playbackRouting = playback.lastRouting || {};
+    const playbackHasError = Boolean(playback.lastError || playback.status === 'error' || playbackRouting.routed === false);
+    const playbackRouted = playbackRouting.routed === true;
+    const playbackNeedsRoutingProof = hasOutputDevice && !playbackHasError && !playbackRouted;
+    add(
+      'browser.heartbeat',
+      hasInlineBrowserState || (heartbeatStatus.present && !heartbeatStatus.stale) ? 'ok' : 'error',
+      'Browser Host-Tab',
+      hasInlineBrowserState
+        ? 'Aktueller Browserzustand wurde mit dem Preflight gesendet.'
+        : (heartbeatStatus.present
+          ? `Letzter Browser-Heartbeat ist stale (${heartbeatStatus.ageMs}ms).`
+          : 'Kein Browser-Heartbeat empfangen; der Standalone-Host-Tab ist nicht nachweisbar aktiv.'),
+      hasInlineBrowserState || (heartbeatStatus.present && !heartbeatStatus.stale)
+        ? null
+        : 'AnimazingPal Standalone-UI im Browser offen lassen und neu laden.'
+    );
+    add(
+      'audio.output',
+      hasOutputDevice ? 'ok' : 'warn',
+      'Audio-Ausgabe',
+      hasOutputDevice
+        ? `Ausgabe gesetzt: ${liveHost.audio.outputDeviceLabel || liveHost.audio.outputDeviceId}.`
+        : 'Kein explizites Ausgabegerät gesetzt; Browser/Windows-Default wird genutzt.',
+      hasOutputDevice ? null : 'CABLE Input im Audio-Routing auswählen.'
+    );
+    if (hasOutputDevice) {
+      add(
+        'audio.device',
+        outputDeviceAvailable ? 'ok' : 'error',
+        'Audio-Device',
+        outputDeviceAvailable
+          ? 'Das konfigurierte Ausgabe-Device ist im Browser verfuegbar.'
+          : `Das gespeicherte Ausgabe-Device ist im Browser nicht verfuegbar (${liveHost.audio.outputDeviceLabel || liveHost.audio.outputDeviceId}). Audio wuerde auf Standardausgabe fallen und Animaze nicht erreichen.`,
+        outputDeviceAvailable ? null : 'In der Standalone-UI Audiogeraet auswaehlen und CABLE Input erneut freigeben.'
+      );
+    }
+    add(
+      'audio.browser',
+      hasOutputDevice && (!sinkSupported || !outputDeviceAvailable) ? 'error' : (audioUnlocked ? 'ok' : 'warn'),
+      'Browser-Audio',
+      hasOutputDevice && !sinkSupported
+        ? 'Browser kann das konfigurierte Ausgabegerät nicht direkt ansteuern.'
+        : (audioUnlocked ? 'Audio ist freigeschaltet.' : 'Audio ist noch nicht per User-Klick freigeschaltet.'),
+      hasOutputDevice && !sinkSupported
+        ? 'Windows-Standardausgabe auf CABLE Input setzen oder Browser mit setSinkId verwenden.'
+        : (audioUnlocked ? null : 'In der Standalone-UI auf „Audio aktivieren“ klicken.')
+    );
+    add(
+      'audio.playback',
+      playbackHasError ? 'error' : (playbackNeedsRoutingProof ? 'warn' : 'ok'),
+      'Browser-TTS Playback',
+      playbackHasError
+        ? `Browser-TTS meldet einen Playback/Routing-Fehler: ${playback.lastError || playbackRouting.reason || playback.status || 'unbekannt'}.`
+        : (playbackNeedsRoutingProof
+          ? `Browser-TTS wurde noch nicht erfolgreich auf ${liveHost.audio.outputDeviceLabel || liveHost.audio.outputDeviceId} geroutet (${playback.status || 'noch kein Testlauf gemeldet'}).`
+          : `Browser-TTS Playback: ${playback.status || 'noch kein Testlauf gemeldet'}.`),
+      playbackHasError || playbackNeedsRoutingProof
+        ? 'Audiogeraet erneut freigeben, Sprachtest ausfuehren und Preflight wiederholen.'
+        : null
+    );
+
+    add(
+      'animaze.connection',
+      this.isConnected ? 'ok' : 'error',
+      'Animaze',
+      this.isConnected
+        ? 'Animaze ist verbunden.'
+        : (this.reconnectTimer ? `Animaze ist getrennt; Reconnect ${this.reconnectAttempts}/${this.maxReconnectAttempts} ist geplant.` : 'Animaze ist nicht verbunden.'),
+      this.isConnected
+        ? null
+        : (this.reconnectTimer ? 'Kurz warten oder manuell verbinden, falls Animaze nicht laeuft.' : 'Animaze starten und AnimazingPal auf Port 9000 verbinden.')
+    );
+
+    const lastMovementTest = this.liveHostDiagnostics.lastMovementTest;
+    const movementProbeAgeMs = lastMovementTest?.checkedAt ? Date.now() - Date.parse(lastMovementTest.checkedAt) : null;
+    const movementProbeStaleMs = Math.max(30000, Number(liveHost.diagnostics?.movementProbeStaleMs) || 300000);
+    const movementProbeIsStale = lastMovementTest?.success === true && (!Number.isFinite(movementProbeAgeMs) || movementProbeAgeMs > movementProbeStaleMs);
+    add(
+      'animaze.movementProbe',
+      movementProbeIsStale ? 'warn' : (lastMovementTest?.success ? 'ok' : (lastMovementTest ? 'error' : 'warn')),
+      'Animaze Bewegungstest',
+      lastMovementTest
+        ? (lastMovementTest.success
+          ? (movementProbeIsStale
+            ? `Letzter Motion-Test ist stale (${Number.isFinite(movementProbeAgeMs) ? `${movementProbeAgeMs}ms` : 'unbekanntes Alter'} > ${movementProbeStaleMs}ms).`
+            : `Letzter Motion-Befehl gesendet: ${lastMovementTest.name || lastMovementTest.index} (${lastMovementTest.checkedAt}).`)
+          : `Letzter Motion-Test fehlgeschlagen: ${lastMovementTest.error || 'unbekannt'}.`)
+        : 'Noch kein Animaze-Bewegungstest in dieser Laufzeit ausgefuehrt.',
+      lastMovementTest?.success && !movementProbeIsStale ? null : 'Im Diagnosebereich "Animaze Bewegung testen" ausfuehren und Avatar sichtbar pruefen.'
+    );
+
+    add(
+      'animaze.idleMotion',
+      liveHost.idleMotion?.enabled ? 'ok' : 'warn',
+      'Automatische Idle-Motion',
+      liveHost.idleMotion?.enabled
+        ? `Aktiv: alle ca. ${liveHost.idleMotion.intervalMs}ms (${liveHost.idleMotion.actionType}).`
+        : 'Automatische Idle-Motion ist deaktiviert; der Avatar kann ohne Events statisch wirken.',
+      liveHost.idleMotion?.enabled ? null : 'Idle-Motion aktivieren oder Event-Aktionen häufiger triggern.'
+    );
+
+    const sourceUsername = String(liveHost.source?.username || '').trim();
+    const sourceStatus = this.getLiveHostSourceStatus();
+    add(
+      'source.username',
+      sourceUsername ? 'ok' : 'error',
+      'TikTok Quelle',
+      sourceUsername ? `Read-only Quelle: @${sourceUsername}.` : 'Kein öffentlicher TikTok-LIVE-Kanal konfiguriert.',
+      sourceUsername ? null : 'Öffentlichen LIVE-Kanal eintragen und lesend verbinden.'
+    );
+    add(
+      'source.readOnly',
+      liveHost.source?.readOnly !== false ? 'ok' : 'error',
+      'Read-only Schutz',
+      liveHost.source?.readOnly !== false ? 'Quelle ist read-only; es werden keine Aktionen an TikTok gesendet.' : 'Read-only Schutz ist nicht aktiv.',
+      liveHost.source?.readOnly !== false ? null : 'Read-only für fremde TikTok-LIVEs aktivieren.'
+    );
+
+    add(
+      'source.connection',
+      !sourceUsername ? 'error' : (sourceStatus.connectedToSource ? 'ok' : (sourceStatus.autoConnect ? 'warn' : 'error')),
+      'TikTok Quellenverbindung',
+      sourceStatus.connectedToSource
+        ? `Read-only Quelle @${sourceStatus.username} ist verbunden.`
+        : (sourceStatus.connected
+          ? `TikTok ist verbunden, aber nicht eindeutig mit @${sourceStatus.username || sourceUsername}.`
+          : `Read-only Quelle @${sourceStatus.username || sourceUsername || '?'} ist nicht verbunden.`),
+      sourceStatus.connectedToSource
+        ? null
+        : (sourceStatus.autoConnect ? 'Watchdog reconnectet automatisch; Status beobachten.' : 'Quelle lesend verbinden oder Auto-Connect aktivieren.')
+    );
+    const sourceEventStatus = this.getLiveHostSourceEventStatus(liveHost);
+    add(
+      'source.events',
+      !sourceStatus.connectedToSource ? 'warn' : (!sourceEventStatus.seen || sourceEventStatus.stale ? 'warn' : 'ok'),
+      'TikTok Event-Fluss',
+      !sourceStatus.connectedToSource
+        ? 'Event-Fluss kann erst nach Quellenverbindung bewertet werden.'
+        : (!sourceEventStatus.seen
+          ? 'Seit Prozessstart wurde noch kein TikTok-Event vom Live Host verarbeitet.'
+          : (sourceEventStatus.stale
+            ? `Letztes TikTok-Event ist stale (${sourceEventStatus.ageMs}ms > ${sourceEventStatus.thresholdMs}ms).`
+            : `Letztes TikTok-Event: ${sourceEventStatus.eventType} vor ${sourceEventStatus.ageMs}ms.`)),
+      sourceStatus.connectedToSource && sourceEventStatus.stale && liveHost.source?.reconnectOnEventStale
+        ? 'Watchdog reconnectet die Quelle automatisch bei stale Events.'
+        : (sourceStatus.connectedToSource && (sourceEventStatus.stale || !sourceEventStatus.seen)
+          ? 'Chat/Gift-Testevent abwarten oder Event-Stale-Reconnect aktivieren.'
+          : null)
+    );
+
+    const runtime = this.getLiveHostRuntimeStatus();
+    add(
+      'runtime.rateLimit',
+      runtime.responseSlotsUsedLastMinute < Math.max(1, Number(liveHost.response?.maxResponsesPerMinute) || 10) ? 'ok' : 'warn',
+      'Antwortlimit',
+      `${runtime.responseSlotsUsedLastMinute}/${liveHost.response?.maxResponsesPerMinute || 10} Antwortslots in der letzten Minute genutzt.`,
+      runtime.responseSlotsUsedLastMinute < Math.max(1, Number(liveHost.response?.maxResponsesPerMinute) || 10) ? null : 'Kurz warten oder Antworten/Minute erhöhen.'
+    );
+
+    const processedEvents = Number(runtime.diagnostics?.processedEvents) || 0;
+    const respondedEvents = Number(runtime.diagnostics?.respondedEvents) || 0;
+    const skippedEvents = Number(runtime.diagnostics?.skippedEvents) || 0;
+    const silenceWarnAfterEvents = Math.max(1, Number(liveHost.response?.silenceWarnAfterEvents) || 5);
+    const responseStarved = processedEvents >= silenceWarnAfterEvents && respondedEvents === 0;
+    add(
+      'runtime.responseFlow',
+      responseStarved ? 'warn' : 'ok',
+      'Host Antwortfluss',
+      responseStarved
+        ? `Host hat ${processedEvents} Events verarbeitet, aber noch keine Antwort gesprochen. Letzter Grund: ${runtime.diagnostics?.lastEventResult?.reason || 'unbekannt'}.`
+        : `Antwortfluss: ${respondedEvents} gesprochen, ${skippedEvents} übersprungen, ${processedEvents} verarbeitet.`,
+      responseStarved
+        ? 'Decision-Schwelle, Event-Aktivierung, Templates, Brain-Kanal und Rate-Limits prüfen.'
+        : null
+    );
+
+    const summary = checks.reduce((acc, check) => {
+      acc[check.status === 'error' ? 'errors' : check.status === 'warn' ? 'warnings' : 'ok'] += 1;
+      return acc;
+    }, { ok: 0, warnings: 0, errors: 0 });
+
+    return {
+      ready: summary.errors === 0,
+      checkedAt: new Date().toISOString(),
+      summary,
+      checks
+    };
+  }
+
+  _formatLiveHostMessage(message) {
+    const liveHost = this.config?.brain?.liveHost || buildLiveHostDefaults();
+    const sentences = String(message || '').match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [];
+    return sentences.slice(0, liveHost.response.maxSentences).join(' ').trim().slice(0, liveHost.response.maxCharacters);
+  }
+
+  _renderLiveHostTemplate(template, data = {}) {
+    const values = {
+      username: data.uniqueId || data.username || 'Viewer',
+      nickname: data.nickname || data.uniqueId || data.username || 'Viewer',
+      comment: data.comment || '',
+      giftName: data.giftName || '',
+      count: data.repeatCount || data.likeCount || 1,
+      coins: (data.diamondCount || 0) * (data.repeatCount || 1)
+    };
+    return Object.entries(values).reduce((text, [key, value]) => text.replace(new RegExp(`\\{${key}\\}`, 'g'), String(value)), String(template || ''));
+  }
+
+  decideLiveHostResponse(eventType, data = {}, event = {}, liveHost = buildLiveHostDefaults()) {
+    const response = liveHost.response || {};
+    const mode = ['auto', 'probability', 'always', 'off'].includes(response.decisionMode)
+      ? response.decisionMode
+      : 'auto';
+    const reasons = [];
+    const hasResponseChannel = !!event.templateEnabled || !!event.brainEnabled;
+
+    if (!hasResponseChannel) return { mode, respond: false, score: 0, threshold: response.minDecisionScore ?? 0.55, reasons: ['no_response_channel'] };
+    if (mode === 'off') return { mode, respond: false, score: 0, threshold: response.minDecisionScore ?? 0.55, reasons: ['off'] };
+    if (mode === 'always') return { mode, respond: true, score: 1, threshold: response.minDecisionScore ?? 0.55, reasons: ['always'] };
+    if (mode === 'probability') {
+      const probability = Number.isFinite(Number(event.probability)) ? Number(event.probability) : 1;
+      return { mode, respond: Math.random() <= probability, score: probability, threshold: probability, reasons: ['probability'] };
+    }
+
+    let score = 0;
+    const coins = (Number(data.diamondCount) || 0) * (Number(data.repeatCount) || 1);
+    const likes = Number(data.likeCount) || 0;
+    if (event.templateEnabled && event.template) {
+      score += 0.4;
+      reasons.push('explicit_template');
+    }
+
+    if (eventType === 'chat') {
+      const comment = String(data.comment || '').trim();
+      const lowered = comment.toLocaleLowerCase();
+      if (!comment || /^[\p{Emoji_Presentation}\p{Extended_Pictographic}\s!?.]+$/u.test(comment)) {
+        reasons.push('low_signal');
+      }
+      if (/[?？]/.test(comment) || /\b(was|wie|warum|wieso|wann|wo|wer|welche|kannst|kann|why|how|what|when|where|who)\b/i.test(comment)) {
+        score += 0.35;
+        reasons.push('question');
+      }
+      if (/@(?:host|animazingpal)\b/i.test(comment) || /\b(host|avatar|animazingpal)\b/i.test(lowered)) {
+        score += 0.25;
+        reasons.push('mention');
+      }
+      if (Number(data.teamMemberLevel) >= 10 || data.isSubscriber || data.isModerator) {
+        score += 0.2;
+        reasons.push('supporter');
+      }
+      if (comment.length >= 25) {
+        score += 0.1;
+        reasons.push('substantive');
+      }
+      if (/\b(danke|thanks|hilfe|help|erklär|erklaer|explain|meinung|opinion)\b/i.test(lowered)) {
+        score += 0.15;
+        reasons.push('intent');
+      }
+    } else if (eventType === 'gift') {
+      score = 0.75;
+      reasons.push('gift');
+      if (coins >= 10) {
+        score += 0.1;
+        reasons.push('valuable_gift');
+      }
+      if ((Number(data.repeatCount) || 1) > 1) {
+        score += 0.1;
+        reasons.push('repeat_gift');
+      }
+    } else if (['follow', 'share', 'subscribe'].includes(eventType)) {
+      score = 0.8;
+      reasons.push(eventType);
+    } else if (eventType === 'like') {
+      score = likes >= Math.max(10, Number(event.minLikes) || 0) ? 0.6 : 0.35;
+      reasons.push(likes >= Math.max(10, Number(event.minLikes) || 0) ? 'like_burst' : 'like');
+    } else if (eventType === 'join') {
+      score += 0.2;
+      reasons.push('join');
+    }
+
+    const threshold = Number.isFinite(Number(response.minDecisionScore)) ? Number(response.minDecisionScore) : 0.55;
+    return { mode, respond: score >= threshold, score: Math.min(1, score), threshold, reasons };
+  }
+
+  findAnimazeItem(collectionName, candidates) {
+    const data = this.animazeData || this.platformData || {};
+    const collection = Array.isArray(data[collectionName]) ? data[collectionName] : [];
+    const names = candidates.map(name => String(name).toLocaleLowerCase());
+    return collection.find(item => {
+      const label = String(item.friendlyName || item.animName || item.itemName || item.name || '').toLocaleLowerCase();
+      return names.some(candidate => label.includes(candidate));
+    }) || null;
+  }
+
+  selectSituationalAvatarAction(eventType, data = {}) {
+    const coins = (Number(data.diamondCount) || 0) * (Number(data.repeatCount) || 1);
+    if (eventType === 'gift') {
+      const giftName = String(data.giftName || '').toLocaleLowerCase();
+      const highValue = coins >= 100;
+      const emote = highValue
+        ? this.findAnimazeItem('emotes', ['money', 'firework', 'confetti'])
+        : giftName.includes('rose') || giftName.includes('heart')
+          ? this.findAnimazeItem('emotes', ['love', 'heart', 'hearts'])
+          : this.findAnimazeItem('emotes', ['confetti', 'love', 'heart']);
+      return emote ? { actionType: 'emote', actionValue: emote.itemName || emote.friendlyName } : null;
+    }
+    if (eventType === 'follow') {
+      const action = this.findAnimazeItem('specialActions', ['short hello', 'hello']);
+      return action ? { actionType: 'specialAction', actionValue: action.index } : null;
+    }
+    if (eventType === 'share' || eventType === 'subscribe') {
+      const action = this.findAnimazeItem('specialActions', ['dance', 'macarena', 'robot']);
+      if (action) return { actionType: 'specialAction', actionValue: action.index };
+      const emote = this.findAnimazeItem('emotes', ['confetti', 'firework']);
+      return emote ? { actionType: 'emote', actionValue: emote.itemName || emote.friendlyName } : null;
+    }
+    if (eventType === 'chat') {
+      const idle = this.findAnimazeItem('idleAnims', ['explaining', 'simple idle']);
+      return idle ? { actionType: 'idle', actionValue: idle.index } : null;
+    }
+    if (eventType === 'like' && (Number(data.likeCount) || 0) >= 10) {
+      const emote = this.findAnimazeItem('emotes', ['love', 'heart']);
+      return emote ? { actionType: 'emote', actionValue: emote.itemName || emote.friendlyName } : null;
+    }
+    return null;
+  }
+
+  async processLiveHostEvent(eventType, data = {}, options = {}) {
+    this.ensureLiveHostRuntime();
+    const liveHost = this.config?.brain?.liveHost;
+    const event = liveHost?.events?.[eventType];
+    if (!liveHost?.enabled) return { handled: false };
+    if (!options.delegated) this.recordLiveHostSourceEvent(eventType);
+    if (!options.delegated && (this.liveHostOperatingModeOverride || liveHost.operatingMode || 'standalone') === 'sidekick') {
+      return { handled: false, responded: false, reason: 'delegated-to-sidekick' };
+    }
+    const complete = result => {
+      this.recordLiveHostEventOutcome(eventType, result);
+      return result;
+    };
+    if (!event?.enabled) return complete({ handled: false, responded: false, reason: 'event-disabled' });
+
+    const isDelegatedHostSpeech = options.delegated
+      && (data.isHostSpeech === true || data.source === 'host-mic' || options.evaluation?.source === 'sidekick-host-speech');
+    if (!isDelegatedHostSpeech) {
+      const dedupe = this.isDuplicateLiveHostEvent(eventType, data);
+      if (dedupe.duplicate) {
+        return complete({ handled: true, responded: false, duplicate: true, reason: 'duplicate' });
+      }
+    }
+
+    const coins = (Number(data.diamondCount) || 0) * (Number(data.repeatCount) || 1);
+    const likes = Number(data.likeCount) || 0;
+    const quantity = Number(data.repeatCount) || 1;
+    if (coins < event.minCoins || likes < event.minLikes || quantity < event.minQuantity) {
+      return complete({ handled: true, responded: false, reason: 'minimum-filter' });
+    }
+    const decision = options.forceRespond
+      ? {
+        respond: true,
+        score: Number(options.evaluation?.score) || 1,
+        reason: 'sidekick-selected',
+        selection: options.evaluation?.type || 'assistant'
+      }
+      : this.decideLiveHostResponse(eventType, data, event, liveHost);
+
+    this.liveHostEventCooldowns ||= new Map();
+    const now = Date.now();
+    if (!options.delegated && now - (this.liveHostEventCooldowns.get(eventType) || 0) < event.cooldownMs) {
+      return complete({ handled: true, responded: false, reason: 'cooldown' });
+    }
+    if (!options.delegated) this.liveHostEventCooldowns.set(eventType, now);
+
+    if (event.avatarActionEnabled && this.isConnected) {
+      const action = this.selectSituationalAvatarAction(eventType, data);
+      if (action) {
+        await this.executeAction(action, {
+          username: data.uniqueId || data.username || 'Viewer',
+          nickname: data.nickname || data.uniqueId || data.username || 'Viewer',
+          giftName: data.giftName || '',
+          count: data.repeatCount || data.likeCount || 1
+        });
+        this.liveHostLastAvatarActionAt = Date.now();
+      }
+    }
+
+    if (!decision.respond) return complete({ handled: true, responded: false, decision });
+    if (!this.canUseLiveHostResponseSlot(liveHost)) {
+      return complete({ handled: true, responded: false, decision, rateLimited: true, reason: 'rate-limited' });
+    }
+
+    const username = data.uniqueId || data.username || 'Viewer';
+    let responded = false;
+    let spokenText = null;
+    let speechBlocked = false;
+    let speechFailureReason = null;
+    const recordSpeechAttempt = (speechResult, message) => {
+      if (speechResult?.success === false || speechResult?.blocked) {
+        speechBlocked = speechBlocked || !!speechResult?.blocked;
+        speechFailureReason ||= speechResult?.reason || speechResult?.error || 'speech-failed';
+        return false;
+      }
+      responded = true;
+      spokenText = message;
+      this.recordLiveHostResponseSlot();
+      return true;
+    };
+    if (event.templateEnabled && event.template) {
+      const message = this._formatLiveHostMessage(this._renderLiveHostTemplate(event.template, data));
+      if (message) {
+        const speechResult = await this.speakHostResponse(message, { eventType, username, userId: username });
+        recordSpeechAttempt(speechResult, message);
+      }
+    }
+
+    if (event.brainEnabled && this.brainEngine && eventType !== 'join') {
+      const method = {
+        chat: () => this.brainEngine.processChat(username, data.comment || '', { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision }),
+        gift: () => this.brainEngine.processGift(username, data.giftName || 'gift', coins || 1, { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision }),
+        follow: () => this.brainEngine.processFollow(username, { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision }),
+        share: () => this.brainEngine.processShare(username, { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision }),
+        like: () => this.brainEngine.processLike(username, likes || 1, { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision }),
+        subscribe: () => this.brainEngine.processSubscribe(username, { nickname: data.nickname, forceRespond: true, systemPromptOverride: event.prompt, decision })
+      }[eventType];
+      const response = method ? await method() : null;
+      if (response?.text) {
+        const message = this._formatLiveHostMessage(response.text);
+        const speechResult = await this.speakHostResponse(message, { eventType, username, userId: username });
+        recordSpeechAttempt(speechResult, message);
+      }
+    }
+    const outcome = { handled: true, responded };
+    if (options.delegated && spokenText) outcome.spokenText = spokenText;
+    if (!responded && speechFailureReason) {
+      outcome.reason = speechBlocked ? 'speech-blocked' : 'speech-failed';
+      outcome.speechBlocked = speechBlocked;
+      outcome.speechFailed = !speechBlocked;
+      outcome.speechFailureReason = speechFailureReason;
+    }
+    return complete(outcome);
+  }
+
+  processSidekickEvent(eventType, data = {}, evaluation = {}) {
+    return this.processLiveHostEvent(eventType, data, {
+      delegated: true,
+      forceRespond: true,
+      evaluation
+    });
+  }
+
+  async processSidekickHostSpeech(data = {}, evaluation = {}) {
+    this.ensureLiveHostRuntime();
+    const liveHost = this.config?.brain?.liveHost;
+    const event = liveHost?.events?.chat;
+    const complete = result => {
+      this.recordLiveHostEventOutcome('hostSpeech', result);
+      return result;
+    };
+
+    if (!liveHost?.enabled) return complete({ handled: false, responded: false, reason: 'live-host-disabled' });
+    if (!event?.enabled) return complete({ handled: false, responded: false, reason: 'event-disabled' });
+    if (!event.brainEnabled || !this.brainEngine) {
+      return complete({ handled: true, responded: false, reason: 'brain-unavailable' });
+    }
+
+    if (!this.canUseLiveHostResponseSlot(liveHost)) {
+      return complete({ handled: true, responded: false, rateLimited: true, reason: 'rate-limited' });
+    }
+
+    const username = data.username || data.uniqueId || data.nickname || evaluation.hostName || 'Host';
+    const message = String(data.message || data.comment || data.text || '').trim();
+    if (!message) return complete({ handled: true, responded: false, reason: 'empty-host-speech' });
+
+    const decision = {
+      respond: true,
+      score: Number(evaluation?.score) || 1,
+      reason: 'sidekick-selected',
+      selection: evaluation?.type || 'host-speech'
+    };
+
+    if (event.avatarActionEnabled && this.isConnected) {
+      const action = this.selectSituationalAvatarAction('chat', {
+        ...data,
+        comment: message,
+        isHostSpeech: true,
+        source: data.source || 'host-mic'
+      });
+      if (action) {
+        await this.executeAction(action, {
+          username,
+          nickname: data.nickname || username,
+          giftName: '',
+          count: 1
+        });
+        this.liveHostLastAvatarActionAt = Date.now();
+      }
+    }
+
+    if (typeof this.brainEngine.processHostSpeech !== 'function') {
+      return complete({ handled: true, responded: false, decision, reason: 'host-brain-unavailable' });
+    }
+
+    const response = await this.brainEngine.processHostSpeech(username, message, {
+      nickname: data.nickname,
+      forceRespond: true,
+      deferCommit: true,
+      source: evaluation.source || 'sidekick-host-speech',
+      systemPromptOverride: event.prompt,
+      decision,
+      liveContext: {
+        recentEvents: Array.isArray(data.recentEvents) ? data.recentEvents : [],
+        viewerCount: data.viewerCount
+      }
+    });
+
+    if (!response?.text) {
+      return complete({ handled: true, responded: false, decision, reason: 'no-brain-response' });
+    }
+
+    const spokenText = this._formatLiveHostMessage(response.text);
+    const speechResult = await this.speakHostResponse(spokenText, {
+      eventType: 'hostSpeech',
+      username,
+      userId: data.userId || 'sidekick-host'
+    });
+    if (speechResult?.success === false || speechResult?.blocked) {
+      const speechBlocked = !!speechResult?.blocked;
+      return complete({
+        handled: true,
+        responded: false,
+        decision,
+        reason: speechBlocked ? 'speech-blocked' : 'speech-failed',
+        speechBlocked,
+        speechFailed: !speechBlocked,
+        speechFailureReason: speechResult?.reason || speechResult?.error || 'speech-failed'
+      });
+    }
+
+    this.recordLiveHostResponseSlot();
+    if (typeof response.commit === 'function') {
+      try {
+        response.commit();
+      } catch (error) {
+        this.api.log(`Failed to commit host speech response memory: ${error.message}`, 'warn');
+      }
+    }
+    return complete({
+      handled: true,
+      responded: true,
+      decision,
+      spokenText
+    });
+  }
+
+  setLiveHostOperatingMode(mode, options = {}) {
+    if (!['standalone', 'sidekick'].includes(mode)) return false;
+    if (options.persist === false) {
+      this.liveHostOperatingModeOverride = mode;
+    } else {
+      this.config.brain.liveHost.operatingMode = mode;
+      this.api.setConfig?.('config', this.config);
+    }
+    this.safeEmitStatus?.();
+    return true;
+  }
+
+  clearLiveHostOperatingModeOverride() {
+    this.liveHostOperatingModeOverride = null;
+    this.safeEmitStatus?.();
+  }
+
+  resolveAvatarBundleForGift(gift = {}) {
+    const liveHost = this.config?.brain?.liveHost || buildLiveHostDefaults();
+    if (!liveHost.avatarSwitch?.enabled) return null;
+    const bundles = Array.isArray(liveHost.avatarBundles) ? liveHost.avatarBundles : [];
+    const giftId = gift.giftId === null || gift.giftId === undefined ? '' : String(gift.giftId).trim();
+    const giftName = String(gift.giftName || '').trim().toLocaleLowerCase();
+    const byId = giftId
+      ? bundles.find(bundle => (bundle.giftIds || []).some(id => String(id).trim() === giftId))
+      : null;
+    if (byId) return byId;
+    if (!liveHost.avatarSwitch.matchGiftNameFallback || !giftName) return null;
+    return bundles.find(bundle => (bundle.giftNames || []).some(name => String(name).trim().toLocaleLowerCase() === giftName)) || null;
+  }
+
+  async activateAvatarBundle(bundleId, options = {}) {
+    const liveHost = this.config?.brain?.liveHost;
+    const bundle = liveHost?.avatarBundles?.find(item => item.id === bundleId);
+    if (!bundle) return { success: false, error: 'Avatar bundle not found' };
+
+    const previousBundleId = liveHost.activeAvatarBundleId || '';
+    if (bundle.avatarName) {
+      const loaded = await this.loadAvatar(bundle.avatarName);
+      if (!loaded) return { success: false, error: `Avatar could not be loaded: ${bundle.avatarName}` };
+    }
+    if (bundle.personalityId && this.brainEngine) {
+      await this.brainEngine.setActivePersonality(bundle.personalityId);
+      this.config.brain.activePersonality = bundle.personalityId;
+    }
+
+    liveHost.activeAvatarBundleId = bundle.id;
+    this.api.setConfig?.('config', this.config);
+    this.api.emit('animazingpal:avatar-bundle-activated', {
+      bundleId: bundle.id,
+      avatarName: bundle.avatarName || null,
+      personalityId: bundle.personalityId || null,
+      reason: options.reason || 'manual'
+    });
+
+    if (this.avatarRevertTimer) clearTimeout(this.avatarRevertTimer);
+    if (!liveHost.avatarSwitch.persistUntilNextSwitch && liveHost.avatarSwitch.revertAfterMs > 0 && previousBundleId) {
+      this.avatarRevertTimer = setTimeout(() => {
+        this.activateAvatarBundle(previousBundleId, { reason: 'automatic-revert' }).catch(error => {
+          this.api.log(`Avatar bundle revert failed: ${error.message}`, 'warn');
+        });
+      }, liveHost.avatarSwitch.revertAfterMs);
+    }
+
+    return { success: true, bundle };
+  }
+
   relayChatMessage(message, options = {}) {
     const useEcho = options.useEcho ?? false;
+    const liveHost = this.config?.brain?.liveHost;
+    const sourceEvent = options.metadata?.sourceEvent || options.eventType || 'manual';
+    const hostSpeechEvents = new Set(['brainResponse', 'standaloneResponse', 'gift', 'follow', 'share', 'like', 'subscribe', 'join']);
+    const useFishHost = !!liveHost?.enabled && !!liveHost?.tts?.enabled && hostSpeechEvents.has(options.eventType);
 
-    if (this.isConnected) {
+    if (useFishHost) {
+      this.speakHostResponse(message, {
+        username: options.username,
+        eventType: sourceEvent,
+        userId: options.metadata?.userId
+      }).catch(error => {
+        this.api.log(`Failed to relay host response to Fish.audio: ${error.message}`, 'warn');
+      });
+    }
+
+    if (this.isConnected && !useFishHost) {
       try {
         const result = this.sendChatMessage(message, useEcho);
         if (result && typeof result.catch === 'function') {
@@ -3368,7 +4975,14 @@ class AnimazingPalPlugin {
         shouldUseEcho = useEcho;
       }
       
-      await this.sendChatMessage(message, shouldUseEcho);
+      if (this.config.brain?.liveHost?.enabled) {
+        await this.speakHostResponse(message, {
+          eventType: placeholders.eventType || 'manual',
+          username: placeholders.username || placeholders.nickname || 'AnimazingPal'
+        });
+      } else {
+        await this.sendChatMessage(message, shouldUseEcho);
+      }
     }
   }
 
@@ -3380,6 +4994,16 @@ class AnimazingPalPlugin {
     const giftId = data.giftId;
     const giftName = data.giftName;
     const giftValue = data.diamondCount || 1;
+    const liveHost = this.config.brain?.liveHost;
+    const avatarBundle = this.resolveAvatarBundleForGift({ giftId, giftName });
+    const giftSequenceComplete = data.repeatEnd !== false;
+    let avatarReady = Promise.resolve();
+    if (avatarBundle && liveHost?.events?.gift?.avatarActionEnabled && (!liveHost?.avatarSwitch?.waitForRepeatEnd || giftSequenceComplete)) {
+      avatarReady = this.activateAvatarBundle(avatarBundle.id, { reason: `gift:${giftId || giftName}` }).catch(error => {
+        this.api.log(`Gift avatar bundle activation failed: ${error.message}`, 'error');
+      });
+    }
+    avatarReady.then(() => this.processLiveHostEvent('gift', data)).catch(error => this.api.log(`Live host gift error: ${error.message}`, 'warn'));
 
     // Evaluate logic matrix first
     const logicMatrixAction = this.evaluateLogicMatrix('gift', {
@@ -3476,7 +5100,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('gift', placeholders);
@@ -3558,6 +5182,7 @@ class AnimazingPalPlugin {
     const comment = data.comment;
 
     if (!comment) return;
+    this.processLiveHostEvent('chat', data).catch(error => this.api.log(`Live host chat error: ${error.message}`, 'warn'));
 
     const placeholders = {
       username,
@@ -3631,7 +5256,7 @@ class AnimazingPalPlugin {
     }
 
     // Legacy: Forward to ChatPal directly if enabled (without AI)
-    if (this.config.chatToAvatar?.enabled) {
+    if (this.config.chatToAvatar?.enabled && !this.config.brain?.liveHost?.enabled) {
       const prefix = this.config.chatToAvatar.prefix || '';
       let message = prefix ? `${prefix} ${username}: ${comment}` : `${username}: ${comment}`;
 
@@ -3670,7 +5295,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled && this.config.brain?.autoRespond?.chat) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled && this.config.brain?.autoRespond?.chat) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('chat', placeholders);
@@ -3741,6 +5366,7 @@ class AnimazingPalPlugin {
     this.api.log(`Follow event from ${username}`, 'info');
 
     const placeholders = { username, nickname: data.nickname || username };
+    this.processLiveHostEvent('follow', data).catch(error => this.api.log(`Live host follow error: ${error.message}`, 'warn'));
 
     this.emitVrchatIntent('follow', {
       username,
@@ -3806,7 +5432,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled && this.config.brain?.autoRespond?.follows) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled && this.config.brain?.autoRespond?.follows) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('follow', placeholders);
@@ -3873,6 +5499,7 @@ class AnimazingPalPlugin {
     this.api.log(`Share event from ${username}`, 'info');
 
     const placeholders = { username, nickname: data.nickname || username };
+    this.processLiveHostEvent('share', data).catch(error => this.api.log(`Live host share error: ${error.message}`, 'warn'));
 
     this.emitVrchatIntent('share', {
       username,
@@ -3944,7 +5571,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled && this.config.brain?.autoRespond?.shares) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled && this.config.brain?.autoRespond?.shares) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('share', placeholders);
@@ -4009,6 +5636,7 @@ class AnimazingPalPlugin {
     if (!this.canTriggerEvent('like', username)) return;
 
     const likeCount = data.likeCount || 1;
+    this.processLiveHostEvent('like', data).catch(error => this.api.log(`Live host like error: ${error.message}`, 'warn'));
     const action = this.config.eventActions?.like;
     const threshold = action?.threshold || 10;
 
@@ -4094,7 +5722,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled && this.config.brain?.autoRespond?.like) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled && this.config.brain?.autoRespond?.like) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('like', placeholders);
@@ -4166,6 +5794,7 @@ class AnimazingPalPlugin {
     this.api.log(`Subscribe event from ${username}`, 'info');
 
     const placeholders = { username, nickname: data.nickname || username };
+    this.processLiveHostEvent('subscribe', data).catch(error => this.api.log(`Live host subscribe error: ${error.message}`, 'warn'));
 
     this.emitVrchatIntent('subscribe', {
       username,
@@ -4237,7 +5866,7 @@ class AnimazingPalPlugin {
     }
 
     // Handle response based on standalone mode
-    if (this.brainEngine && this.config.brain?.enabled && this.config.brain?.autoRespond?.subscribe) {
+    if (this.brainEngine && this.config.brain?.enabled && !this.config.brain?.liveHost?.enabled && this.config.brain?.autoRespond?.subscribe) {
       if (this.config.brain.standaloneMode) {
         // Standalone mode: use template-based response
         const message = this.buildStandaloneResponse('subscribe', placeholders);
@@ -4331,7 +5960,8 @@ class AnimazingPalPlugin {
       autoRespond: this.config.brain.autoRespond,
       maxResponsesPerMinute: this.config.brain.maxResponsesPerMinute,
       chatResponseProbability: this.config.brain.chatResponseProbability,
-      apiKeyConfigured: !!this.config.brain.openaiApiKey
+      apiKeyConfigured: !!this.config.brain.openaiApiKey,
+      liveHost: sanitizeLiveHostConfig(this.config.brain.liveHost || buildLiveHostDefaults())
     } : null;
 
     const viewerbaseConfig = this.config.viewerbase ? {
@@ -4426,6 +6056,7 @@ class AnimazingPalPlugin {
       supportedPlatforms: this.getSupportedPlatforms(),
       overrideBehaviors: this.overrideBehaviors,
       brainStatistics: brainStats,
+      liveHostRuntime: this.getLiveHostRuntimeStatus(),
       viewerbase: this.getViewerbaseStatus()
     });
   }
@@ -4445,6 +6076,7 @@ class AnimazingPalPlugin {
 
   async destroy() {
     this.api.log('Destroying AnimazingPal Plugin...', 'info');
+    this.clearLiveHostOperatingModeOverride();
     
     // Shutdown brain engine
     if (this.brainEngine) {
@@ -4466,12 +6098,23 @@ class AnimazingPalPlugin {
         this.api.log(`Disconnect error stack: ${error.stack}`, 'debug');
       }
     }
+
+    this.stopLiveHostIdleMotion();
     
     this.lastEventTimes.clear();
     this.pendingRequests.clear();
     if (this.viewerbaseSyncTimer) {
       clearTimeout(this.viewerbaseSyncTimer);
       this.viewerbaseSyncTimer = null;
+    }
+    if (this.liveHostSourceTimer) {
+      clearTimeout(this.liveHostSourceTimer);
+      this.liveHostSourceTimer = null;
+    }
+    this.stopLiveHostSourceWatchdog();
+    if (this.liveHostEventDeduper && typeof this.liveHostEventDeduper.destroy === 'function') {
+      this.liveHostEventDeduper.destroy();
+      this.liveHostEventDeduper = null;
     }
     this.viewerbaseSyncPending = null;
     this.viewerbaseSyncInFlight = false;

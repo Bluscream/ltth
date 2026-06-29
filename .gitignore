@@ -67,11 +67,3 @@ build-src/installer/*.exe
 LTTH-Setup-*.exe
 test-quiz-timing.js
 test-new-voices.js
-
-# Root-level junk
-*.exe
-naked.zip
-tmp-*.png
-webgpu-*.png
-naked/
-runtime/

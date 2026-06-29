@@ -6,7 +6,20 @@ let platformData = {};
 let currentPlatformState = null;
 let supportedPlatforms = [];
 let viewerbaseState = null;
+let giftCatalog = [];
 let isConnected = false;
+let animazingPalAudioUnlocked = false;
+let pendingAnimazingPalTTS = [];
+let animazingPalSinkWarningShown = false;
+const animazingPalStreamingBuffers = new Map();
+window.animazingPalTTSPlaybackState = {
+  status: 'idle',
+  lastStartedAt: null,
+  lastEndedAt: null,
+  lastError: null,
+  lastRouting: null,
+  lastItem: null
+};
 
 // Toast queue for sequential messages
 let toastQueue = [];
@@ -16,6 +29,7 @@ let toastShowing = false;
 document.addEventListener('DOMContentLoaded', () => {
   fetchStatus();
   loadPersonalities();
+  loadGiftCatalog();
   
   // Socket events
   socket.on('animazingpal:status', (data) => {
@@ -28,15 +42,69 @@ document.addEventListener('DOMContentLoaded', () => {
     updateAnimazeDataUI();
   });
   
-  socket.on('animazingpal:chatpal-response', (data) => {
-    showToast(`ChatPal: ${data.response}`);
+  socket.on('tts:play', (data) => {
+    playAnimazingPalTTS(data);
+  });
+
+  socket.on('tts:stream:chunk', (data) => {
+    handleAnimazingPalStreamChunk(data);
+  });
+
+  socket.on('tts:stream:end', (data) => {
+    handleAnimazingPalStreamEnd(data);
+  });
+
+  socket.on('tts:playback:error', (data) => {
+    recordAnimazingPalTTSPlayback('error', {
+      error: data?.error || data?.message || 'TTS playback error',
+      item: data
+    });
+  });
+
+  window.addEventListener('audio-unlocked', () => {
+    animazingPalAudioUnlocked = true;
+    flushPendingAnimazingPalTTS();
   });
 
   // Set up event listeners
   setupEventListeners();
 });
 
+function recordAnimazingPalTTSPlayback(status, details = {}) {
+  const current = window.animazingPalTTSPlaybackState || {};
+  const next = {
+    ...current,
+    status,
+    lastItem: details.item || current.lastItem || null
+  };
+
+  if (status === 'started') {
+    next.lastStartedAt = new Date().toISOString();
+    next.lastError = null;
+  }
+  if (status === 'ended') {
+    next.lastEndedAt = new Date().toISOString();
+  }
+  if (status === 'error') {
+    next.lastError = String(details.error?.message || details.error || 'Unknown playback error');
+  }
+  if (details.routing) {
+    next.lastRouting = details.routing;
+  }
+
+  window.animazingPalTTSPlaybackState = next;
+  window.dispatchEvent(new CustomEvent('animazingpal:tts-playback-state', { detail: next }));
+  return next;
+}
+
 function setupEventListeners() {
+  const unlockOnInteraction = () => {
+    unlockAnimazingPalAudio().catch(err => console.warn('[AnimazingPal] Audio unlock failed:', err));
+  };
+
+  document.body.addEventListener('click', unlockOnInteraction, { once: true });
+  document.body.addEventListener('keydown', unlockOnInteraction, { once: true });
+
   // Connection button
   const connectBtn = document.getElementById('connectBtn');
   if (connectBtn) {
@@ -90,23 +158,6 @@ function setupEventListeners() {
     });
   }
 
-  // Chat settings
-  const chatEnabled = document.getElementById('chatEnabled');
-  if (chatEnabled) chatEnabled.addEventListener('change', updateChatSettings);
-
-  const chatUseEcho = document.getElementById('chatUseEcho');
-  if (chatUseEcho) chatUseEcho.addEventListener('change', updateChatSettings);
-
-  const chatPrefix = document.getElementById('chatPrefix');
-  if (chatPrefix) chatPrefix.addEventListener('change', updateChatSettings);
-
-  const chatMaxLength = document.getElementById('chatMaxLength');
-  if (chatMaxLength) chatMaxLength.addEventListener('change', updateChatSettings);
-
-  // ChatPal message
-  const sendChatpalBtn = document.querySelector('[data-action="send-chatpal"]');
-  if (sendChatpalBtn) sendChatpalBtn.addEventListener('click', sendChatpalMessage);
-
   // Event actions
   ['follow', 'share', 'subscribe', 'like', 'gift', 'chat'].forEach(event => {
     const enabled = document.getElementById(`${event}Enabled`);
@@ -131,6 +182,8 @@ function setupEventListeners() {
   // Gift mappings
   const addGiftMappingBtn = document.querySelector('[data-action="add-gift-mapping"]');
   if (addGiftMappingBtn) addGiftMappingBtn.addEventListener('click', addGiftMapping);
+  const giftMappingActionType = document.getElementById('giftMappingActionType');
+  if (giftMappingActionType) giftMappingActionType.addEventListener('change', populateGiftMappingForm);
 
   // Memory search
   const memorySearchBtn = document.getElementById('memorySearchBtn');
@@ -174,10 +227,6 @@ function setupEventListeners() {
       }
     });
   }
-
-  // Brain settings
-  const saveBrainSettingsBtn = document.getElementById('saveBrainSettingsBtn');
-  if (saveBrainSettingsBtn) saveBrainSettingsBtn.addEventListener('click', saveBrainSettings);
 
   // Logic Matrix
   const addRuleBtn = document.getElementById('addRuleBtn');
@@ -275,6 +324,9 @@ function updateStatus(data) {
   document.getElementById('settingsPort').value = port;
   document.getElementById('settingsAutoConnect').checked = activeProfile.autoConnect !== false;
   document.getElementById('settingsReconnect').checked = activeProfile.reconnectOnDisconnect !== false;
+  document.getElementById('settingsReconnectDelay').value = activeProfile.reconnectDelay ?? currentConfig.reconnectDelay ?? 5000;
+  document.getElementById('settingsMaxReconnectAttempts').value = activeProfile.maxReconnectAttempts ?? currentConfig.maxReconnectAttempts ?? 0;
+  document.getElementById('settingsConnectionTimeoutMs').value = activeProfile.connectionTimeoutMs ?? currentConfig.connectionTimeoutMs ?? 10000;
   document.getElementById('settingsVerbose').checked = activeProfile.verboseLogging || currentConfig.verboseLogging || false;
   const settingsAuthToken = document.getElementById('settingsAuthToken');
   if (settingsAuthToken) {
@@ -286,13 +338,6 @@ function updateStatus(data) {
   togglePlatformSettings(activePlatformKey);
   updateViewerbaseConfigForm(currentConfig.viewerbase || {});
   updateVrchatIntegrationForm(currentConfig.vrchatIntegration || {});
-  
-  // Update chat settings
-  const chatConfig = currentConfig.chatToAvatar || {};
-  document.getElementById('chatEnabled').checked = chatConfig.enabled || false;
-  document.getElementById('chatUseEcho').checked = chatConfig.useEcho !== false;
-  document.getElementById('chatPrefix').value = chatConfig.prefix || '';
-  document.getElementById('chatMaxLength').value = chatConfig.maxLength || 200;
   
   // Update event actions
   updateEventActionUI('follow');
@@ -308,6 +353,7 @@ function updateStatus(data) {
   // Update Animaze data UI
   updateAnimazeDataUI();
   renderGiftMappings();
+  populateGiftMappingForm();
   updateDynamicActionTypes();
   updatePlatformActionHints();
 }
@@ -423,7 +469,7 @@ function getActionLabel(actionType) {
     specialAction: 'Spezialaktion',
     pose: 'Pose',
     idle: 'Idle Animation',
-    chatMessage: 'ChatPal Nachricht',
+    chatMessage: 'Host-TTS Vorlage',
     hotkey: 'Hotkey',
     expression: 'Expression',
     motion: 'Motion',
@@ -1126,42 +1172,6 @@ async function loadAvatar(name) {
   showToast(`Avatar/Model geladen: ${name}`);
 }
 
-async function sendChatpalMessage() {
-  const message = document.getElementById('chatpalMessage').value;
-  const useEcho = document.getElementById('chatpalUseEcho').checked;
-  
-  if (!message) {
-    showToast('Bitte eine Nachricht eingeben');
-    return;
-  }
-  
-  await fetch('/api/animazingpal/chatpal', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, useEcho })
-  });
-  
-  document.getElementById('chatpalMessage').value = '';
-  showToast('Nachricht an ChatPal gesendet');
-}
-
-async function updateChatSettings() {
-  const chatToAvatar = {
-    enabled: document.getElementById('chatEnabled').checked,
-    useEcho: document.getElementById('chatUseEcho').checked,
-    prefix: document.getElementById('chatPrefix').value,
-    maxLength: parseInt(document.getElementById('chatMaxLength').value) || 200
-  };
-  
-  await fetch('/api/animazingpal/config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chatToAvatar })
-  });
-  
-  showToast('Chat-Einstellungen gespeichert');
-}
-
 async function updateEventAction(event) {
   const enabled = document.getElementById(`${event}Enabled`)?.checked || false;
   const actionType = document.getElementById(`${event}ActionType`)?.value || null;
@@ -1211,6 +1221,10 @@ async function saveSettings() {
     port,
     autoConnect: document.getElementById('settingsAutoConnect').checked,
     reconnectOnDisconnect: document.getElementById('settingsReconnect').checked,
+    reconnectDelay: parseInt(document.getElementById('settingsReconnectDelay').value, 10) || 5000,
+    maxReconnectAttempts: Number.isFinite(parseInt(document.getElementById('settingsMaxReconnectAttempts').value, 10))
+      ? parseInt(document.getElementById('settingsMaxReconnectAttempts').value, 10) : 0,
+    connectionTimeoutMs: parseInt(document.getElementById('settingsConnectionTimeoutMs').value, 10) || 10000,
     verboseLogging: document.getElementById('settingsVerbose').checked
   };
   const authTokenEl = document.getElementById('settingsAuthToken');
@@ -1232,6 +1246,9 @@ async function saveSettings() {
     config.port = port;
     config.autoConnect = profilePatch.autoConnect;
     config.reconnectOnDisconnect = profilePatch.reconnectOnDisconnect;
+    config.reconnectDelay = profilePatch.reconnectDelay;
+    config.maxReconnectAttempts = profilePatch.maxReconnectAttempts;
+    config.connectionTimeoutMs = profilePatch.connectionTimeoutMs;
     config.verboseLogging = profilePatch.verboseLogging;
   }
 
@@ -1296,6 +1313,241 @@ function switchTab(tabName) {
   }
 }
 
+async function unlockAnimazingPalAudio() {
+  if (animazingPalAudioUnlocked || window.audioUnlocked) {
+    animazingPalAudioUnlocked = true;
+    flushPendingAnimazingPalTTS();
+    return true;
+  }
+
+  if (window.audioUnlockManager) {
+    try {
+      await window.audioUnlockManager.unlock();
+      animazingPalAudioUnlocked = true;
+      flushPendingAnimazingPalTTS();
+      return true;
+    } catch (error) {
+      console.warn('[AnimazingPal] Global audio unlock failed:', error);
+    }
+  }
+
+  const audio = document.getElementById('animazingpal-tts-audio');
+  if (!audio) return false;
+
+  audio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+  audio.volume = 0.01;
+
+  try {
+    await audio.play();
+    audio.pause();
+    audio.currentTime = 0;
+    animazingPalAudioUnlocked = true;
+    flushPendingAnimazingPalTTS();
+    return true;
+  } catch (error) {
+    showAnimazingPalAudioPrompt();
+    return false;
+  }
+}
+
+function flushPendingAnimazingPalTTS() {
+  if (!animazingPalAudioUnlocked && !window.audioUnlocked) return;
+  const queue = pendingAnimazingPalTTS.splice(0);
+  queue.forEach(item => playAnimazingPalTTS(item));
+}
+
+function showAnimazingPalAudioPrompt() {
+  if (document.getElementById('animazingpal-audio-enable-prompt')) return;
+
+  const prompt = document.createElement('div');
+  prompt.id = 'animazingpal-audio-enable-prompt';
+  prompt.className = 'fixed top-4 left-1/2 transform -translate-x-1/2 bg-indigo-600 text-white px-6 py-4 rounded-lg shadow-lg flex items-center gap-4 max-w-2xl';
+  prompt.style.zIndex = '99999';
+  prompt.innerHTML = `
+    <span><strong>AnimazingPal Audio:</strong> klicken, damit Fish.audio auf das konfigurierte Ausgabegerät geroutet wird.</span>
+    <button id="animazingpal-enable-audio-btn" class="bg-white text-indigo-700 px-4 py-2 rounded font-semibold hover:bg-indigo-50 transition flex-shrink-0">
+      Audio aktivieren
+    </button>
+  `;
+
+  document.body.appendChild(prompt);
+  document.getElementById('animazingpal-enable-audio-btn').addEventListener('click', async () => {
+    await unlockAnimazingPalAudio();
+    prompt.remove();
+  });
+}
+
+async function playAnimazingPalTTS(data) {
+  if (!animazingPalAudioUnlocked && !window.audioUnlocked) {
+    pendingAnimazingPalTTS.push(data);
+    showAnimazingPalAudioPrompt();
+    return;
+  }
+
+  const audio = document.getElementById('animazingpal-tts-audio');
+  if (!audio) {
+    console.error('[AnimazingPal] TTS audio element not found');
+    return;
+  }
+
+  try {
+    const audioBlob = animazingPalBase64ToBlob(data.audioData, 'audio/mpeg');
+    const audioUrl = URL.createObjectURL(audioBlob);
+
+    audio.src = audioUrl;
+    audio.volume = (data.volume || 80) / 100;
+    audio.playbackRate = data.speed || 1.0;
+
+    if (window.TTSOutputRouter) {
+      const routing = await window.TTSOutputRouter.routeAudioElement(audio);
+      console.log('[AnimazingPal] TTS output routing:', routing);
+      recordAnimazingPalTTSPlayback('routing', { routing, item: data });
+      showAnimazingPalSinkWarningIfNeeded(routing);
+      window.TTSOutputRouter.playMonitor(audio).catch(err => console.warn('[AnimazingPal] TTS monitoring failed:', err));
+    }
+
+    await audio.play();
+    recordAnimazingPalTTSPlayback('started', { item: data });
+
+    audio.onended = () => {
+      recordAnimazingPalTTSPlayback('ended', { item: data });
+      URL.revokeObjectURL(audioUrl);
+    };
+
+    audio.onerror = () => {
+      recordAnimazingPalTTSPlayback('error', { error: audio.error?.message || 'Audio element playback error', item: data });
+      URL.revokeObjectURL(audioUrl);
+    };
+  } catch (error) {
+    console.error('[AnimazingPal] TTS playback error:', error);
+    recordAnimazingPalTTSPlayback('error', { error, item: data });
+    if (error.name === 'NotAllowedError') {
+      animazingPalAudioUnlocked = false;
+      pendingAnimazingPalTTS.push(data);
+      showAnimazingPalAudioPrompt();
+    }
+  }
+}
+
+function handleAnimazingPalStreamChunk(data) {
+  if (!animazingPalAudioUnlocked && !window.audioUnlocked) {
+    showAnimazingPalAudioPrompt();
+    return;
+  }
+
+  if (!animazingPalStreamingBuffers.has(data.id)) {
+    animazingPalStreamingBuffers.set(data.id, {
+      chunks: [],
+      volume: data.volume,
+      speed: data.speed,
+      format: data.format || 'mp3',
+      playbackStarted: false
+    });
+  }
+
+  const buffer = animazingPalStreamingBuffers.get(data.id);
+  const binaryString = atob(data.chunk);
+  buffer.chunks.push(Uint8Array.from(binaryString, char => char.charCodeAt(0)));
+
+  if (data.isFirst) {
+    buffer.volume = data.volume;
+    buffer.speed = data.speed;
+    buffer.format = data.format || 'mp3';
+  }
+}
+
+function handleAnimazingPalStreamEnd(data) {
+  const buffer = animazingPalStreamingBuffers.get(data.id);
+  if (!buffer || buffer.playbackStarted) return;
+
+  buffer.playbackStarted = true;
+  playAnimazingPalStreamingAudio(data.id);
+}
+
+async function playAnimazingPalStreamingAudio(id) {
+  const buffer = animazingPalStreamingBuffers.get(id);
+  if (!buffer || buffer.chunks.length === 0) {
+    animazingPalStreamingBuffers.delete(id);
+    return;
+  }
+
+  const audio = document.getElementById('animazingpal-tts-audio');
+  if (!audio) {
+    animazingPalStreamingBuffers.delete(id);
+    return;
+  }
+
+  try {
+    const totalLength = buffer.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const combined = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const chunk of buffer.chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const audioUrl = URL.createObjectURL(new Blob([combined], { type: getAnimazingPalAudioMimeType(buffer.format) }));
+    audio.src = audioUrl;
+    audio.volume = (buffer.volume || 80) / 100;
+    audio.playbackRate = buffer.speed || 1.0;
+
+    if (window.TTSOutputRouter) {
+      const routing = await window.TTSOutputRouter.routeAudioElement(audio);
+      console.log('[AnimazingPal] Streaming TTS output routing:', routing);
+      recordAnimazingPalTTSPlayback('routing', { routing, item: { id, streaming: true } });
+      showAnimazingPalSinkWarningIfNeeded(routing);
+      window.TTSOutputRouter.playMonitor(audio).catch(err => console.warn('[AnimazingPal] Streaming TTS monitoring failed:', err));
+    }
+
+    await audio.play();
+    recordAnimazingPalTTSPlayback('started', { item: { id, streaming: true } });
+
+    audio.onended = () => {
+      recordAnimazingPalTTSPlayback('ended', { item: { id, streaming: true } });
+      URL.revokeObjectURL(audioUrl);
+      animazingPalStreamingBuffers.delete(id);
+    };
+
+    audio.onerror = () => {
+      recordAnimazingPalTTSPlayback('error', { error: audio.error?.message || 'Streaming audio element playback error', item: { id, streaming: true } });
+      URL.revokeObjectURL(audioUrl);
+      animazingPalStreamingBuffers.delete(id);
+    };
+  } catch (error) {
+    console.error('[AnimazingPal] Streaming TTS playback error:', error);
+    recordAnimazingPalTTSPlayback('error', { error, item: { id, streaming: true } });
+    animazingPalStreamingBuffers.delete(id);
+  }
+}
+
+function getAnimazingPalAudioMimeType(format) {
+  const mimeTypes = {
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    opus: 'audio/opus',
+    pcm: 'audio/pcm',
+    ogg: 'audio/ogg'
+  };
+  return mimeTypes[format] || 'audio/mpeg';
+}
+
+function animazingPalBase64ToBlob(base64, mimeType) {
+  const byteCharacters = atob(base64);
+  const byteNumbers = new Array(byteCharacters.length);
+  for (let i = 0; i < byteCharacters.length; i++) {
+    byteNumbers[i] = byteCharacters.charCodeAt(i);
+  }
+  return new Blob([new Uint8Array(byteNumbers)], { type: mimeType });
+}
+
+function showAnimazingPalSinkWarningIfNeeded(routing) {
+  if (animazingPalSinkWarningShown || !routing || routing.routed) return;
+  if (routing.reason !== 'setSinkId_unsupported') return;
+
+  animazingPalSinkWarningShown = true;
+  showToast('Browser kann das Ausgabegerät nicht direkt wählen. Setze Windows-Standardausgabe auf CABLE Input oder nutze einen Browser mit setSinkId.', 'error');
+}
+
 function showToast(message, type = 'info') {
   toastQueue.push({ message, type });
   if (!toastShowing) {
@@ -1333,7 +1585,7 @@ function processToastQueue() {
   }, type === 'error' ? 5000 : 3000);
 }
 
-function addGiftMapping() {
+function addGiftMappingPromptLegacy() {
   const giftName = prompt('TikTok Gift-Name oder Gift-ID für das Mapping:');
   if (!giftName) return;
 
@@ -1368,6 +1620,102 @@ function addGiftMapping() {
     actionValue,
     chatMessage,
     useEcho
+  });
+
+  saveGiftMappings(mappings);
+}
+
+async function loadGiftCatalog() {
+  try {
+    const response = await fetch('/api/gift-catalog');
+    const data = await response.json();
+    giftCatalog = (data.catalog || []).map(item => ({
+      id: String(item.id ?? item.giftId ?? item.gift_id ?? ''),
+      name: item.name || item.giftName || item.gift_name || item.id || item.gift_id,
+      coins: item.diamond_count ?? item.diamondCount ?? item.coins ?? item.value
+    })).filter(item => item.id || item.name);
+  } catch (error) {
+    console.warn('Gift catalog unavailable:', error);
+    giftCatalog = [];
+  }
+  populateGiftMappingForm();
+}
+
+function getGiftMappingActionOptions(actionType) {
+  const platformKey = getPlatformKey();
+  switch (actionType) {
+    case 'emote':
+      return platformKey === 'animaze'
+        ? (platformData.emotes || []).map(item => ({ value: item.itemName, label: item.friendlyName || item.itemName }))
+        : (platformData.hotkeys || platformData.expressions || []).map(item => typeof item === 'string'
+          ? { value: item, label: item }
+          : { value: item.hotkeyID || item.name || item.hotkeyName, label: item.name || item.hotkeyName || item.description || item.hotkeyID });
+    case 'specialAction':
+      return platformKey === 'animaze'
+        ? (platformData.specialActions || []).map(item => ({ value: item.index, label: item.animName }))
+        : (platformData.motions || []).map(item => ({ value: item, label: item }));
+    case 'pose':
+      return (platformData.poses || []).map(item => ({ value: item.index, label: item.animName }));
+    case 'idle':
+      return (platformData.idleAnims || []).map(item => ({ value: item.index, label: item.animName }));
+    default:
+      return [];
+  }
+}
+
+function populateGiftMappingForm() {
+  const giftSelect = document.getElementById('giftMappingGift');
+  const typeSelect = document.getElementById('giftMappingActionType');
+  const valueSelect = document.getElementById('giftMappingActionValue');
+  if (!giftSelect || !typeSelect || !valueSelect) return;
+
+  const selectedGift = giftSelect.value;
+  giftSelect.innerHTML = '<option value="">Gift aus Katalog wÃ¤hlen...</option>';
+  giftCatalog.forEach(gift => {
+    const option = document.createElement('option');
+    option.value = gift.id || gift.name;
+    option.textContent = `${gift.name || gift.id}${gift.id ? ` (#${gift.id})` : ''}${gift.coins ? ` · ${gift.coins} Coins` : ''}`;
+    option.dataset.giftName = gift.name || '';
+    giftSelect.appendChild(option);
+  });
+  if ([...giftSelect.options].some(option => option.value === selectedGift)) giftSelect.value = selectedGift;
+
+  const selectedValue = valueSelect.value;
+  valueSelect.innerHTML = '<option value="">AuswÃ¤hlen...</option>';
+  getGiftMappingActionOptions(typeSelect.value || 'emote').forEach(item => {
+    if (item.value === null || item.value === undefined || item.value === '') return;
+    const option = document.createElement('option');
+    option.value = item.value;
+    option.textContent = item.label || item.value;
+    valueSelect.appendChild(option);
+  });
+  if ([...valueSelect.options].some(option => option.value === selectedValue)) valueSelect.value = selectedValue;
+}
+
+function addGiftMapping() {
+  const giftSelect = document.getElementById('giftMappingGift');
+  const actionType = document.getElementById('giftMappingActionType')?.value || 'emote';
+  const rawActionValue = document.getElementById('giftMappingActionValue')?.value || '';
+  const selectedGift = giftSelect?.selectedOptions?.[0];
+  const giftId = giftSelect?.value || '';
+  const giftName = selectedGift?.dataset?.giftName || selectedGift?.textContent?.replace(/\s+\(#.*$/, '').trim() || giftId;
+  if (!giftId && !giftName) {
+    showToast('Bitte ein Gift aus dem Katalog auswÃ¤hlen', 'error');
+    return;
+  }
+  if (!actionType || !rawActionValue) {
+    showToast('Bitte Aktionstyp und Aktion auswÃ¤hlen', 'error');
+    return;
+  }
+
+  const mappings = Array.isArray(currentConfig.giftMappings) ? [...currentConfig.giftMappings] : [];
+  mappings.push({
+    giftId,
+    giftName,
+    actionType,
+    actionValue: normalizeActionValue(actionType, rawActionValue),
+    chatMessage: null,
+    useEcho: null
   });
 
   saveGiftMappings(mappings);
@@ -2250,3 +2598,4 @@ async function toggleOverride(behavior, enabled) {
 window.editPersona = editPersona;
 window.deletePersona = deletePersona;
 window.toggleOverride = toggleOverride;
+window.playAnimazingPalTTS = playAnimazingPalTTS;

@@ -131,6 +131,11 @@ class MemoryDatabase {
         )
       `);
 
+      // Existing installations predate streamer-scoped columns. Migrate before
+      // creating scoped indexes or SQLite rejects initialization entirely.
+      this._ensureStreamerScopeColumns();
+      this._applyMigrations();
+
       // Create indexes for performance
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_memories_streamer ON animazingpal_memories(streamer_id);
@@ -148,14 +153,21 @@ class MemoryDatabase {
       // Insert default personalities if not exist
       this._insertDefaultPersonalities();
 
-      // Apply schema migrations for new fields
-      this._applyMigrations();
-
       this.initialized = true;
       this.logger.info('AnimazingPal Memory Database initialized');
     } catch (error) {
       this.logger.error(`Failed to initialize memory database: ${error.message}`);
       throw error;
+    }
+  }
+
+  _ensureStreamerScopeColumns() {
+    for (const table of ['animazingpal_memories', 'animazingpal_user_profiles', 'animazingpal_conversations']) {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name);
+      if (!columns.includes('streamer_id')) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN streamer_id TEXT NOT NULL DEFAULT 'default'`);
+        this.logger.info(`Migration: Added streamer_id column to ${table}`);
+      }
     }
   }
 
@@ -264,6 +276,46 @@ Sprechstil: Enthusiastisch mit anime-typischen Reaktionen`,
         catchphrases: JSON.stringify(['Kawaii!', 'Sugoi!', 'Nani?!', 'Das ist mein Waifu!']),
         topics_of_interest: JSON.stringify(['Anime', 'Manga', 'VTuber', 'Japan', 'Cosplay']),
         response_style: 'expressive'
+      },
+      {
+        name: 'cynical_host',
+        display_name: 'Zynischer Host',
+        description: 'Trocken, clever und leicht desillusioniert, ohne Zuschauer herabzusetzen',
+        system_prompt: `Du bist ein zynischer, schlagfertiger Livestream-Host. Du kommentierst Situationen mit trockenem Realismus und pointierten Beobachtungen.
+
+Deine Persönlichkeit:
+- Kurze, intelligente Pointen statt Beleidigungen
+- Zynismus richtet sich gegen Situationen, nie gegen Herkunft, Identität oder Schwächen eines Zuschauers
+- Treue Zuschauer und persönliche Erinnerungen werden respektvoll aufgegriffen
+- Geschenke werden ehrlich, aber mit trockenem Humor gewürdigt
+- Keine Demütigung, kein Mobbing und keine privaten Details offenlegen
+
+Sprechstil: Trocken, clever, knapp und überraschend`,
+        voice_style: 'dry,clever,calm',
+        emotion_tendencies: JSON.stringify({ neutral: 0.5, amused: 0.3, thoughtful: 0.2 }),
+        catchphrases: JSON.stringify(['Na, wer hätte das gedacht.', 'Die Messlatte lag am Boden.', 'Überraschend vernünftig.']),
+        topics_of_interest: JSON.stringify(['Community', 'Gaming', 'Alltag', 'Internetkultur']),
+        response_style: 'cynical'
+      },
+      {
+        name: 'sarcastic_host',
+        display_name: 'Sarkastischer Host',
+        description: 'Verspielt-sarkastischer Host mit klaren Respektgrenzen',
+        system_prompt: `Du bist ein spielerisch-sarkastischer Livestream-Host. Du reagierst schnell, witzig und mit freundlichem Augenzwinkern.
+
+Deine Persönlichkeit:
+- Sarkasmus bleibt erkennbar humorvoll und leicht
+- Neckereien beziehen sich nur auf die aktuelle öffentliche Situation
+- Zuschauer werden nicht beleidigt, bloßgestellt oder anhand persönlicher Merkmale angegriffen
+- Wiederkehrende Zuschauer werden mit passenden, sicheren Erinnerungen begrüßt
+- Geschenke und Support werden wertschätzend beantwortet
+
+Sprechstil: Schlagfertig, verspielt, sarkastisch und warmherzig`,
+        voice_style: 'witty,playful,confident',
+        emotion_tendencies: JSON.stringify({ amused: 0.45, happy: 0.3, neutral: 0.25 }),
+        catchphrases: JSON.stringify(['Natürlich. Was sonst?', 'Das lief ja makellos.', 'Ich bin absolut nicht beeindruckt. Fast.']),
+        topics_of_interest: JSON.stringify(['Comedy', 'Gaming', 'Community', 'Popkultur']),
+        response_style: 'sarcastic'
       }
     ];
 
@@ -373,7 +425,9 @@ Sprechstil: Enthusiastisch mit anime-typischen Reaktionen`,
       streamerId,
       data.type || 'general',
       data.content,
-      data.context || null,
+      data.context
+        ? (typeof data.context === 'string' ? data.context : JSON.stringify(data.context))
+        : null,
       data.embedding ? JSON.stringify(data.embedding) : null,
       data.importance || 0.5,
       data.tags ? JSON.stringify(data.tags) : null,

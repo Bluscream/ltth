@@ -17,6 +17,8 @@
 const MemoryDatabase = require('./memory-database');
 const VectorMemory = require('./vector-memory');
 const GPTBrainService = require('./gpt-brain-service');
+const { normalizeLiveHostConfig } = require('./live-host-config');
+const ViewerMemoryAdapter = require('./viewer-memory-adapter');
 
 class BrainEngine {
   constructor(api, options = {}) {
@@ -34,6 +36,7 @@ class BrainEngine {
     // Initialize components
     this.memoryDb = new MemoryDatabase(db, this.logger);
     this.vectorMemory = new VectorMemory(this.logger);
+    this.viewerMemory = new ViewerMemoryAdapter(api);
     this.gptBrain = null; // Initialized when API key is set
     
     // Current streamer ID (for per-streamer memory)
@@ -150,20 +153,46 @@ class BrainEngine {
    */
   configure(newConfig) {
     this.config = { ...this.config, ...newConfig };
-    
-    // Update GPT service if API key changed
-    if (newConfig.openaiApiKey) {
-      this.gptBrain = new GPTBrainService(newConfig.openaiApiKey, this.logger, {
-        model: this.config.model,
-        timeout: 30000,
-        maxRetries: 2
-      });
+
+    const liveHostInput = newConfig.liveHost || (
+      newConfig.provider || newConfig.providers || newConfig.response || newConfig.tts
+        ? newConfig
+        : this.config.liveHost || {}
+    );
+    const liveHost = normalizeLiveHostConfig(liveHostInput, newConfig);
+    this.config.liveHost = liveHost;
+    this.config.enabled = newConfig.enabled === true || liveHost.enabled === true;
+    const providerConfig = {
+      ...liveHost.providers[liveHost.provider],
+      provider: liveHost.provider,
+      contextMessages: liveHost.response.contextMessages,
+      cacheTtlMs: liveHost.response.cacheTtlMs
+    };
+
+    if (providerConfig.apiKey || liveHost.provider === 'ollama') {
+      this.gptBrain = new GPTBrainService(providerConfig, this.logger);
+    } else {
+      this.gptBrain = null;
+    }
+
+    this.config.maxResponsesPerMinute = liveHost.response.maxResponsesPerMinute;
+    this.config.chatResponseProbability = liveHost.response.chatProbability;
+    if (this.streamContext) {
+      this.streamContext.speakCooldown = liveHost.response.speakCooldownMs;
     }
     
     // Update active personality if changed
     if (newConfig.activePersonality) {
       this.setActivePersonality(newConfig.activePersonality);
     }
+  }
+
+  _resolveSystemPrompt(options = {}) {
+    return [
+      this.currentPersonality?.system_prompt,
+      this.config.liveHost?.response?.systemPrompt,
+      options.systemPromptOverride
+    ].filter(Boolean).join('\n\n');
   }
 
   /**
@@ -310,6 +339,17 @@ class BrainEngine {
         memories.push(memory.content);
       }
     }
+
+    if (username && this.config.liveHost?.viewerMemory?.enabled) {
+      const viewerContext = this.viewerMemory.getViewerContext(
+        username,
+        this.config.liveHost.viewerMemory,
+        this.config.liveHost.privacy
+      );
+      for (const memory of viewerContext.memories || []) {
+        if (memory.content && !memories.includes(memory.content)) memories.push(memory.content);
+      }
+    }
     
     return memories.slice(0, this.config.maxContextMemories);
   }
@@ -335,6 +375,20 @@ class BrainEngine {
     this.memoryDb.db.prepare(`
       UPDATE animazingpal_memories SET embedding = ? WHERE id = ?
     `).run(JSON.stringify(embedding), memoryId);
+
+    if (options.user && this.config.liveHost?.viewerMemory?.enabled && this.config.liveHost.viewerMemory.writeMemories) {
+      try {
+        this.viewerMemory.recordMemory(options.user, {
+          streamerId: this.config.liveHost.viewerMemory.streamerId || this.getStreamerId(),
+          type: options.type || 'interaction',
+          content,
+          importance: options.importance || 0.5,
+          metadata: { event: options.event || null, tags: options.tags || [] }
+        });
+      } catch (error) {
+        this.logger.warn(`Viewer Profiles memory write failed: ${error.message}`);
+      }
+    }
     
     return memoryId;
   }
@@ -387,10 +441,16 @@ class BrainEngine {
       const contextMemories = this._getContextMemories(message, username);
       const conversationHistory = this.memoryDb.getConversationHistory(this.currentSession, 10);
       const interactionHistory = this.memoryDb.getInteractionHistory(username, 5);
+      const viewerContext = this.config.liveHost?.viewerMemory?.enabled
+        ? this.viewerMemory.getViewerContext(username, this.config.liveHost.viewerMemory, this.config.liveHost.privacy)
+        : { profile: null, insights: null, topGifts: [] };
       
       // Build enhanced user info with interaction context
       const enhancedUserInfo = {
         ...userProfile,
+        ...(viewerContext.profile || {}),
+        viewer_insights: viewerContext.insights || null,
+        top_gifts: viewerContext.topGifts || [],
         interaction_history: interactionHistory,
         recent_interactions: interactionHistory.length,
         last_topic: userProfile.last_topic || 'unknown'
@@ -400,7 +460,7 @@ class BrainEngine {
       const result = await this.gptBrain.generateChatResponse(
         username,
         message,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         {
           memories: contextMemories,
           userInfo: enhancedUserInfo,
@@ -436,6 +496,114 @@ class BrainEngine {
       };
     } catch (error) {
       this.logger.error(`Failed to generate chat response: ${error.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Process speech from the streamer/host without treating it as viewer chat.
+   */
+  async processHostSpeech(hostName, message, options = {}) {
+    if (!this.config.enabled || !this.gptBrain || !this.currentPersonality) {
+      return null;
+    }
+
+    if (!message || !String(message).trim()) {
+      return null;
+    }
+
+    if (!options.forceRespond && !this.config.autoRespond?.chat) {
+      return null;
+    }
+
+    if (!this._checkRateLimit()) {
+      this.logger.debug('Rate limit reached, skipping host speech response');
+      return null;
+    }
+
+    try {
+      const conversationHistory = this.memoryDb.getConversationHistory(this.currentSession, 10);
+      this.memoryDb.storeConversation(this.currentSession, 'user', message, hostName || 'Host');
+      this.storeMemory(`Host ${hostName || 'Host'} sagte: "${message}"`, {
+        type: 'host_speech',
+        event: 'host_speech',
+        importance: 0.35
+      });
+
+      const personality = [
+        this._resolveSystemPrompt(options),
+        'Rolle: Du bist der Sidekick/Co-Host und antwortest dem Streamer, nicht einem Zuschauer.'
+      ].filter(Boolean).join('\n\n');
+
+      const fallbackLiveContext = this.streamContext || {};
+      const providedLiveContext = options.liveContext && typeof options.liveContext === 'object'
+        ? options.liveContext
+        : {};
+      const liveContext = {
+        ...fallbackLiveContext,
+        ...providedLiveContext
+      };
+      if (!Array.isArray(providedLiveContext.recentEvents) || providedLiveContext.recentEvents.length === 0) {
+        liveContext.recentEvents = Array.isArray(fallbackLiveContext.recentEvents)
+          ? fallbackLiveContext.recentEvents
+          : [];
+      }
+      if (providedLiveContext.viewerCount === undefined || providedLiveContext.viewerCount === null) {
+        liveContext.viewerCount = fallbackLiveContext.viewerCount;
+      }
+
+      const result = typeof this.gptBrain.generateHostSpeechResponse === 'function'
+        ? await this.gptBrain.generateHostSpeechResponse(
+          hostName || 'Host',
+          message,
+          personality,
+          {
+            liveContext,
+            conversationHistory: conversationHistory.map(c => ({
+              role: c.role,
+              content: c.content
+            }))
+          }
+        )
+        : await this.gptBrain.generateChatResponse(
+          hostName || 'Host',
+          message,
+          personality,
+          {
+            conversationHistory: conversationHistory.map(c => ({
+              role: c.role,
+              content: c.content
+            }))
+          }
+        );
+
+      const emotion = this._selectEmotion();
+      let committed = false;
+      const commit = () => {
+        if (committed) return false;
+        committed = true;
+        this.memoryDb.storeConversation(this.currentSession, 'assistant', result.content, null, emotion);
+        this.storeMemory(`Ich antwortete Host ${hostName || 'Host'}: "${result.content}"`, {
+          type: 'host_response',
+          event: 'host_speech_response',
+          importance: 0.3
+        });
+        return true;
+      };
+
+      if (!options.deferCommit) {
+        commit();
+      }
+
+      const response = {
+        text: result.content,
+        emotion,
+        cached: result.cached
+      };
+      if (options.deferCommit) response.commit = commit;
+      return response;
+    } catch (error) {
+      this.logger.error(`Failed to generate host speech response: ${error.message}`);
       return null;
     }
   }
@@ -492,7 +660,7 @@ class BrainEngine {
         username,
         giftName,
         giftValue,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         enhancedUserInfo
       );
       
@@ -555,7 +723,7 @@ class BrainEngine {
     try {
       const result = await this.gptBrain.generateFollowResponse(
         username,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         isReturning
       );
       
@@ -603,7 +771,7 @@ class BrainEngine {
     try {
       const result = await this.gptBrain.generateQuickReaction(
         `${username} hat deinen Stream geteilt!`,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         'grateful'
       );
       
@@ -1069,7 +1237,7 @@ class BrainEngine {
     try {
       const result = await this.gptBrain.generateQuickReaction(
         `${username} hat gerade abonniert! Das ist ein besonderer Moment.`,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         'excited'
       );
       
@@ -1104,7 +1272,7 @@ class BrainEngine {
     try {
       const result = await this.gptBrain.generateQuickReaction(
         `Wow, ${likeCount} Likes von ${username}!`,
-        this.currentPersonality.system_prompt,
+        this._resolveSystemPrompt(options),
         'happy'
       );
       
